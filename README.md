@@ -56,4 +56,4 @@ cd ../forgeharvest && cargo run --offline -- serve --bind 127.0.0.1:8790 \
 
 ## Gaps / next gates
 M2 SSH lab EOS/IOS-XE + identity/vault hardening + packet capture needs
-owner say-so. Name final re-check before public repo. No push/deploy done.
+owner say-so. Working name; re-check before relying on it as final.
