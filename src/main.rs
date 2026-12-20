@@ -129,32 +129,163 @@ fn run(args: &[String]) -> Result<String, String> {
 struct Resp {
     status: u16,
     body: Value,
+    text: Option<(String, String)>, // (content-type, body) for GUI HTML
 }
-fn resp(status: u16, body: Value) -> Resp {
-    Resp { status, body }
-}
+fn resp(status: u16, body: Value) -> Resp { Resp { status, body, text: None } }
 fn role_allowed(role: &str, action: &str) -> bool {
     match action {
-        "read" => matches!(role, "admin" | "operator" | "viewer" | "consumer"),
+        "read" => matches!(role, "admin" | "operator" | "viewer"),
         "collect" => matches!(role, "admin" | "operator"),
         "admin" => role == "admin",
+        "consumer" => matches!(role, "admin" | "consumer"),
+        "any" => matches!(role, "admin" | "operator" | "viewer" | "consumer"),
         _ => false,
     }
+}
+fn audit(state: &Path, actor: &str, action: &str, detail: &str) {
+    let hash = audit_append(state, actor, action, detail).unwrap_or_default();
+    if let Ok(c) = m4::open_db(state) {
+        m4::audit_db(&c, actor, action, detail, &hash, &utc_now());
+    }
+}
+
+/// Execute one collect (fixture dir, device fixture/ssh/snmp). Job + run in SQLite.
+fn execute_collect(state: &Path, body: &Value, actor: &str, kind: &str) -> Result<Value, (u16, String)> {
+    let c = m4::open_db(state).map_err(|e| (500, e))?;
+    let device_id = body["device_id"].as_str().unwrap_or("").to_string();
+    let device = if device_id.is_empty() { None } else {
+        Some(m4::get_device(&c, &device_id).map_err(|e| (500, e))?
+            .ok_or((404, format!("no such device {device_id}")))?)
+    };
+    if let Some(d) = &device {
+        if d["status"] == "quarantined" || d["status"] == "rejected" {
+            return Err((409, format!("device {device_id} is {}: confirm/repin first", d["status"])));
+        }
+        // per-device single-flight
+        let running = m4::list_jobs(&c).unwrap_or_default().into_iter()
+            .any(|j| j["device_id"] == device_id.as_str() && j["status"] == "running");
+        if running { return Err((409, format!("collect already running for {device_id} (single-flight)"))); }
+    }
+    let run_id = body["run_id"].as_str().map(|s| s.to_string())
+        .unwrap_or_else(|| format!("run-{}", now_unix()));
+    let job_id = body["job_id"].as_str().map(|s| s.to_string())
+        .unwrap_or_else(|| format!("job-{run_id}"));
+    m4::create_job(&c, &job_id, &device_id, kind, &utc_now()).map_err(|e| (500, e))?;
+    m4::update_job(&c, &job_id, "running", &run_id, "", &utc_now()).map_err(|e| (500, e))?;
+    let result: Result<Value, String> = (|| {
+        let transport = device.as_ref().map(|d| d["transport"].as_str().unwrap_or("fixture").to_string())
+            .unwrap_or_else(|| "fixture".into());
+        match transport.as_str() {
+            "ssh" => {
+                let d = device.as_ref().unwrap();
+                let mut a: Vec<String> = vec!["forgeharvest".into(), "collect-ssh".into(),
+                    "--host".into(), d["host"].as_str().unwrap_or("").into(),
+                    "--port".into(), d["port"].as_i64().unwrap_or(22).to_string(),
+                    "--adapter".into(), body["adapter"].as_str()
+                        .unwrap_or(d["adapter"].as_str().unwrap_or("auto")).into(),
+                    "--username".into(), d["username"].as_str().unwrap_or("").into(),
+                    "--cred-ref".into(), d["cred_ref"].as_str().unwrap_or("").into(),
+                    "--state-dir".into(), state.to_string_lossy().into(),
+                    "--run-id".into(), run_id.clone()];
+                if body["raw_opt_in"].as_bool().unwrap_or(false) { a.push("--raw-opt-in".into()); }
+                collect_ssh(&a)?;
+                load_finalized(state, &run_id)
+            }
+            "snmp" => {
+                let d = device.as_ref().unwrap();
+                let a: Vec<String> = vec!["forgeharvest".into(), "collect-snmp".into(),
+                    "--host".into(), d["host"].as_str().unwrap_or("").into(),
+                    "--port".into(), d["port"].as_i64().unwrap_or(161).to_string(),
+                    "--cred-ref".into(), d["cred_ref"].as_str().unwrap_or("").into(),
+                    "--state-dir".into(), state.to_string_lossy().into(),
+                    "--run-id".into(), run_id.clone(), "--tier".into(), "lab".into()];
+                collect_snmp_cli(&a)?;
+                load_finalized(state, &run_id)
+            }
+            _ => {
+                let adapter_id = body["adapter"].as_str()
+                    .or_else(|| device.as_ref().and_then(|d| d["adapter"].as_str()))
+                    .unwrap_or("").to_string();
+                let dir = body["dir"].as_str()
+                    .or_else(|| device.as_ref().and_then(|d| d["fixture_dir"].as_str()))
+                    .unwrap_or("").to_string();
+                if adapter_id.is_empty() || adapter_id == "auto" || dir.is_empty() {
+                    return Err("fixture collect needs adapter + dir (or device with fixture_dir)".into());
+                }
+                let opts = CollectOpts { run_id: run_id.clone(),
+                    collected_at: body["collected_at"].as_str().unwrap_or(&utc_now()).into(),
+                    raw_opt_in: body["raw_opt_in"].as_bool().unwrap_or(false) };
+                let export = if m3::M3_ADAPTERS.contains(&adapter_id.as_str()) {
+                    m3::collect_vendor_fixture(&adapter_id, Path::new(&dir), &opts, None)?
+                } else {
+                    collect_fixture(&adapter_id, Path::new(&dir), &opts)?
+                };
+                validate_export(&export, "api")?;
+                finalize_run(state, &export)?;
+                Ok(export)
+            }
+        }
+    })();
+    match result {
+        Ok(export) => {
+            m4::record_run(&c, &device_id, &export, &utc_now()).map_err(|e| (500, e))?;
+            m4::update_job(&c, &job_id, "done", &run_id,
+                &format!("tier={}", export["manifest"]["tier"].as_str().unwrap_or("")), &utc_now())
+                .map_err(|e| (500, e))?;
+            audit(state, actor, "collect", &format!("{kind} device={device_id} run={run_id} tier={}",
+                export["manifest"]["tier"].as_str().unwrap_or("")));
+            let job = m4::get_job(&c, &job_id).ok().flatten().unwrap_or(json!({}));
+            Ok(json!({"job": job, "run_id": run_id, "tier": export["manifest"]["tier"],
+                      "canonical_hash": export["manifest"]["canonical_hash"], "export": export}))
+        }
+        Err(e) => {
+            let _ = m4::update_job(&c, &job_id, "failed", &run_id, &e, &utc_now());
+            audit(state, actor, "collect-failed", &format!("{kind} device={device_id} run={run_id}: {e}"));
+            Err((400, e))
+        }
+    }
+}
+
+fn scheduler_tick(state: &Path, actor: &str) -> Value {
+    let mut ran = Vec::new();
+    if let Ok(c) = m4::open_db(state) {
+        let enabled = m4::get_settings(&c).map(|s| s["schedule_enabled"] != "false").unwrap_or(true);
+        if enabled {
+            for s in m4::due_schedules(&c, now_unix()).unwrap_or_default() {
+                let body = json!({"device_id": s["device_id"],
+                    "run_id": format!("run-sched-{}-{}", s["id"].as_str().unwrap_or(""), now_unix())});
+                let r = execute_collect(state, &body, actor, "scheduled");
+                let _ = m4::mark_schedule_ran(&c, s["id"].as_str().unwrap_or(""), now_unix());
+                ran.push(json!({"schedule": s["id"], "ok": r.is_ok(),
+                    "run_id": r.as_ref().map(|v| v["run_id"].clone()).unwrap_or(Value::Null),
+                    "error": r.err().map(|(_, e)| e)}));
+            }
+        }
+    }
+    json!({"ran": ran, "note": "scheduled collect is read-only; never triggers Populator apply/ticket"})
 }
 
 fn serve(args: &[String]) -> Result<String, String> {
     let bind = arg(args, "--bind").unwrap_or_else(|| "127.0.0.1:8790".into());
     let users_path = PathBuf::from(req(args, "--users")?);
     let state = PathBuf::from(req(args, "--state-dir")?);
+    let ui = !args.iter().any(|a| a == "--no-ui");
     std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
+    if let Ok(c) = m4::open_db(&state) { m4::import_legacy_runs(&c, &state, &utc_now()); }
+    // scheduler thread: due schedules -> collect queue execution
+    {
+        let st = state.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let _ = scheduler_tick(&st, "scheduler");
+        });
+    }
     let listener = TcpListener::bind(&bind).map_err(|e| e.to_string())?;
-    eprintln!("forgeharvest serve {bind} tier=fixture auth=on rbac=on ui=none-m1");
+    eprintln!("forgeharvest serve {bind} ui={} auth=on rbac=on sqlite={}",
+        if ui { "on" } else { "off" }, m4::db_path(&state).display());
     for stream in listener.incoming() {
-        let mut stream = match stream {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let mut stream = match stream { Ok(s) => s, Err(_) => continue };
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
         let mut buf: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 8192];
         loop {
@@ -165,215 +296,609 @@ fn serve(args: &[String]) -> Result<String, String> {
                     let text_so_far = String::from_utf8_lossy(&buf);
                     if let Some(pos) = text_so_far.find("\r\n\r\n") {
                         let head = &text_so_far[..pos];
-                        let want: usize = head
-                            .lines()
-                            .find_map(|l| {
-                                let (k, v) = l.split_once(':')?;
-                                if k.trim().eq_ignore_ascii_case("content-length") {
-                                    v.trim().parse().ok()
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(0);
-                        if buf.len() >= pos + 4 + want {
-                            break;
-                        }
+                        let want: usize = head.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse().ok()
+                            } else { None }
+                        }).unwrap_or(0);
+                        if buf.len() >= pos + 4 + want { break; }
                     }
-                    if buf.len() > 1_000_000 {
-                        break;
-                    }
+                    if buf.len() > 2_000_000 { break; }
                 }
                 Err(_) => break,
             }
         }
         let text = String::from_utf8_lossy(&buf).to_string();
-        let r = handle(&text, &users_path, &state);
+        let r = handle(&text, &users_path, &state, ui);
         let reason = match r.status {
-            200 => "OK",
-            400 => "Bad Request",
-            401 => "Unauthorized",
-            403 => "Forbidden",
-            404 => "Not Found",
-            409 => "Conflict",
-            _ => "Error",
+            200 => "OK", 201 => "Created", 400 => "Bad Request", 401 => "Unauthorized",
+            403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", _ => "Error",
         };
-        let body = canonical(&r.body);
-        let _ = write!(
-            stream,
-            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            r.status,
-            reason,
-            body.len(),
-            body
-        );
+        let (ctype, body) = match &r.text {
+            Some((ct, b)) => (ct.clone(), b.clone()),
+            None => ("application/json".into(), canonical(&r.body)),
+        };
+        let _ = write!(stream,
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n{}",
+            r.status, reason, ctype, body.len(), body);
     }
     Ok(String::new())
 }
 
-fn handle(text: &str, users_path: &Path, state: &Path) -> Resp {
+fn governance(state: &Path) -> Value {
+    let c = m4::open_db(state).ok();
+    let devices = c.as_ref().and_then(|c| m4::list_devices(c).ok()).unwrap_or_default();
+    let audit_rows = c.as_ref().and_then(|c| m4::list_audit(c, 500).ok()).unwrap_or_default();
+    let count = |action: &str| audit_rows.iter().filter(|a| a["action"] == action).count();
+    let breakers: Value = std::fs::read_to_string(state.join("breakers.json"))
+        .ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
+    json!({
+        "auth_denied": count("auth-denied"), "rbac_denied": count("rbac-denied"),
+        "csrf_denied": count("csrf-denied"), "rebinding_denied": count("rebinding-denied"),
+        "fingerprint_quarantine": count("fingerprint-quarantine"),
+        "identify_quarantine": count("identify-quarantine"),
+        "quarantined_devices": devices.iter()
+            .filter(|d| d["status"] == "quarantined" || d["status"] == "rejected")
+            .map(|d| json!({"id": d["id"], "status": d["status"], "since": d["updated_at"]}))
+            .collect::<Vec<_>>(),
+        "provisional_devices": devices.iter().filter(|d| d["status"] == "provisional").count(),
+        "breakers": breakers,
+        "raw_evidence": c.as_ref().and_then(|c| m4::raw_meta(c).ok()).unwrap_or_default(),
+    })
+}
+
+fn handle(text: &str, users_path: &Path, state: &Path, ui: bool) -> Resp {
     let mut lines = text.lines();
     let first = lines.next().unwrap_or("");
     let mut parts = first.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
     let mut headers: std::collections::BTreeMap<String, String> = Default::default();
     let mut body = String::new();
     let mut in_body = false;
     for line in lines {
-        if in_body {
-            body.push_str(line);
-            continue;
-        }
-        if line.is_empty() {
-            in_body = true;
-            continue;
-        }
+        if in_body { body.push_str(line); continue; }
+        if line.is_empty() { in_body = true; continue; }
         if let Some((k, v)) = line.split_once(':') {
             headers.insert(k.trim().to_lowercase(), v.trim().to_string());
         }
     }
-    // DNS-rebinding defence: Host must be loopback name
     let host = headers.get("host").cloned().unwrap_or_default();
     let host_name = host.split(':').next().unwrap_or("");
     if !matches!(host_name, "127.0.0.1" | "localhost" | "[::1]") {
-        let _ = audit_append(state, "anonymous", "rebinding-denied", &host);
+        audit(state, "anonymous", "rebinding-denied", &host);
         return resp(403, json!({"error": "host not allowed"}));
     }
-    // Origin / CSRF defence
     if let Some(origin) = headers.get("origin") {
         let ok = origin == &format!("http://{host}") || origin == &format!("https://{host}");
         if !ok {
-            let _ = audit_append(state, "anonymous", "csrf-denied", origin);
+            audit(state, "anonymous", "csrf-denied", origin);
             return resp(403, json!({"error": "origin not allowed"}));
         }
     }
-    if method == "POST" && headers.get("x-harvest-request").map(|s| s.as_str()) != Some("1") {
+    let (route, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
+    let route = route.to_string();
+    let query = query.to_string();
+    // GUI shell carries no data; all data APIs below require auth.
+    if method == "GET" && route == "/" {
+        if !ui { return resp(404, json!({"error": "ui disabled (--no-ui)", "api": "/api/openapi.json"})); }
+        return Resp { status: 200, body: json!({}),
+            text: Some(("text/html; charset=utf-8".into(), include_str!("gui.html").into())) };
+    }
+    if matches!(method.as_str(), "POST" | "PUT" | "DELETE")
+        && headers.get("x-harvest-request").map(|s| s.as_str()) != Some("1") {
         return resp(403, json!({"error": "missing X-Harvest-Request header (CSRF defence)"}));
     }
-    // Auth on every request, loopback included
-    let token = headers
-        .get("authorization")
-        .and_then(|a| a.strip_prefix("Bearer "))
-        .unwrap_or("");
+    let token = headers.get("authorization")
+        .and_then(|a| a.strip_prefix("Bearer ")).unwrap_or("").to_string();
     let users = load_users(users_path).unwrap_or_default();
-    let user = users
-        .iter()
+    let user = users.iter()
         .find(|u| !u.revoked && !token.is_empty() && u.token_hash == sha256_hex(token.as_bytes()))
         .cloned();
     let user = match user {
         Some(u) => u,
         None => {
-            let _ = audit_append(state, "anonymous", "auth-denied", path);
+            audit(state, "anonymous", "auth-denied", &route);
             return resp(401, json!({"error": "unauthorized"}));
         }
     };
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
-    let qparam = |k: &str| {
-        query.split('&').find_map(|p| {
-            let (a, b) = p.split_once('=')?;
-            if a == k { Some(b.to_string()) } else { None }
-        })
-    };
+    let qparam = |k: &str| query.split('&').find_map(|p| {
+        let (a, b) = p.split_once('=')?;
+        if a == k { Some(b.replace("%2F", "/")) } else { None }
+    });
     let body_json: Value = serde_json::from_str(&body).unwrap_or(json!({}));
-    let deny = |action: &str| {
-        let _ = audit_append(state, &user.name, "rbac-denied", action);
-        resp(403, json!({"error": "forbidden", "role": user.role}))
+    let seg: Vec<&str> = route.trim_matches('/').split('/').collect();
+    let c = match m4::open_db(state) {
+        Ok(c) => c,
+        Err(e) => return resp(500, json!({"error": e})),
     };
-    match (method, route) {
-        ("GET", "/api/v1/health") => resp(
-            200,
-            json!({"status":"ok","version":VERSION,"tier":"fixture","user":user.name,"role":user.role}),
-        ),
-        ("GET", "/api/openapi.json") => resp(
-            200,
-            json!({"openapi":"3.0.3","info":{"title":"ForgeHarvest","version":VERSION},
-                   "paths":{"/api/v1/health":{}," /api/v1/adapters":{}," /api/v1/exports/populator":{}," /api/v1/runs/fixture":{}," /api/v1/tokens/rotate":{}," /api/v1/tokens/revoke":{}," /api/v1/repin":{}," /api/v1/audit":{}}}),
-        ),
-        ("GET", "/api/v1/adapters") => {
-            if !role_allowed(&user.role, "read") { return deny("adapters"); }
-            resp(200, json!({"adapters": catalogue(), "tier": "fixture"}))
-        }
-        ("GET", "/api/v1/exports/populator") => {
-            if !role_allowed(&user.role, "read") { return deny("export"); }
-            let run_id = qparam("run_id").unwrap_or_default();
-            match load_finalized(state, &run_id) {
-                Ok(v) => {
-                    let _ = audit_append(state, &user.name, "export-pull", &run_id);
-                    resp(200, v)
-                }
-                Err(e) => resp(404, json!({"error": e})),
-            }
-        }
-        ("POST", "/api/v1/runs/fixture") => {
-            if !role_allowed(&user.role, "collect") { return deny("collect"); }
-            let opts = CollectOpts {
-                run_id: body_json["run_id"].as_str().unwrap_or("run-api-1").into(),
-                collected_at: body_json["collected_at"].as_str().unwrap_or("2026-12-20T00:00:00Z").into(),
-                raw_opt_in: body_json["raw_opt_in"].as_bool().unwrap_or(false),
-            };
-            match collect_fixture(
-                body_json["adapter"].as_str().unwrap_or(""),
-                Path::new(body_json["dir"].as_str().unwrap_or("")),
-                &opts,
-            ) {
-                Ok(export) => {
-                    let _ = finalize_run(state, &export);
-                    let _ = audit_append(state, &user.name, "collect-fixture", &opts.run_id);
-                    resp(200, export)
-                }
-                Err(e) => resp(400, json!({"error": e})),
-            }
-        }
-        ("POST", "/api/v1/tokens/rotate") => {
-            if !role_allowed(&user.role, "admin") { return deny("rotate"); }
-            let name = body_json["name"].as_str().unwrap_or("");
-            let new_hash = body_json["new_token_hash"].as_str().unwrap_or("");
-            let mut users = users.clone();
-            match users.iter_mut().find(|u| u.name == name) {
-                Some(u) if new_hash.len() == 64 => {
-                    u.token_hash = new_hash.into();
-                    u.revoked = false;
-                    let _ = save_users(users_path, &users);
-                    let _ = audit_append(state, &user.name, "token-rotate", name);
-                    resp(200, json!({"rotated": name}))
-                }
-                _ => resp(400, json!({"error": "name/new_token_hash invalid"})),
-            }
-        }
-        ("POST", "/api/v1/tokens/revoke") => {
-            if !role_allowed(&user.role, "admin") { return deny("revoke"); }
-            let name = body_json["name"].as_str().unwrap_or("");
-            let mut users = users.clone();
-            match users.iter_mut().find(|u| u.name == name) {
-                Some(u) => {
-                    u.revoked = true;
-                    let _ = save_users(users_path, &users);
-                    let _ = audit_append(state, &user.name, "token-revoke", name);
-                    resp(200, json!({"revoked": name}))
-                }
-                None => resp(404, json!({"error": "no such user"})),
-            }
-        }
-        ("POST", "/api/v1/repin") => {
-            if !role_allowed(&user.role, "admin") { return deny("repin"); }
-            let _ = audit_append(
-                state,
-                &user.name,
-                "repin",
-                body_json["device"].as_str().unwrap_or(""),
-            );
-            resp(200, json!({"repinned": true, "audited": true}))
-        }
-        ("GET", "/api/v1/audit") => {
-            if !role_allowed(&user.role, "admin") { return deny("audit"); }
-            match audit_verify(state) {
-                Ok(n) => resp(200, json!({"entries": n, "chain": "ok"})),
-                Err(e) => resp(409, json!({"error": e})),
-            }
-        }
-        _ => resp(404, json!({"error": "not found", "tier": "fixture"})),
+    let deny = |action: &str| {
+        audit(state, &user.name, "rbac-denied", action);
+        resp(403, json!({"error": "forbidden", "role": user.role, "action": action}))
+    };
+    let need = |action: &str| role_allowed(&user.role, action);
+    let err = |status: u16, e: String| resp(status, json!({"error": e}));
+    let m = method.as_str();
+
+    // --- health / openapi / dashboard ---
+    if m == "GET" && route == "/api/v1/health" {
+        return resp(200, json!({"status":"ok","version":VERSION,"ui":ui,
+            "user":user.name,"role":user.role,"storage":"sqlite"}));
     }
+    if m == "GET" && route == "/api/openapi.json" {
+        if !need("any") { return deny("openapi"); }
+        return resp(200, m4::openapi());
+    }
+    if m == "GET" && route == "/api/v1/dashboard" {
+        if !need("read") { return deny("dashboard"); }
+        let devices = m4::list_devices(&c).unwrap_or_default();
+        let runs = m4::list_runs(&c).unwrap_or_default();
+        let jobs = m4::list_jobs(&c).unwrap_or_default();
+        let mut tiers: std::collections::BTreeMap<String, usize> = Default::default();
+        for r in &runs { *tiers.entry(r["tier"].as_str().unwrap_or("").into()).or_default() += 1; }
+        return resp(200, json!({
+            "devices": devices.len(), "runs": runs.len(),
+            "jobs_queued": jobs.iter().filter(|j| j["status"] == "queued").count(),
+            "jobs_failed": jobs.iter().filter(|j| j["status"] == "failed").count(),
+            "quarantined": devices.iter().filter(|d| d["status"] == "quarantined").count(),
+            "schedules": m4::list_schedules(&c).map(|s| s.len()).unwrap_or(0),
+            "deliveries_queued": m4::list_deliveries(&c, None).unwrap_or_default()
+                .iter().filter(|d| d["status"] == "queued").count(),
+            "runs_by_tier": tiers.iter().map(|(t, n)| json!({"tier": t, "count": n})).collect::<Vec<_>>(),
+            "governance": governance(state)}));
+    }
+    if m == "GET" && route == "/api/v1/governance" {
+        if !need("read") { return deny("governance"); }
+        return resp(200, governance(state));
+    }
+    // --- devices ---
+    if route == "/api/v1/devices" {
+        if m == "GET" {
+            if !need("read") { return deny("devices"); }
+            return resp(200, json!({"devices": m4::list_devices(&c).unwrap_or_default()}));
+        }
+        if m == "POST" {
+            if !need("admin") { return deny("device-write"); }
+            return match m4::upsert_device(&c, &body_json, &utc_now()) {
+                Ok(d) => { audit(state, &user.name, "device-upsert", d["id"].as_str().unwrap_or(""));
+                           resp(201, json!({"device": d})) }
+                Err(e) => err(400, e),
+            };
+        }
+    }
+    if seg.len() == 4 && seg[..3] == ["api", "v1", "devices"] {
+        let id = seg[3];
+        if m == "GET" {
+            if !need("read") { return deny("device"); }
+            return match m4::get_device(&c, id) {
+                Ok(Some(d)) => resp(200, json!({"device": d})),
+                _ => err(404, format!("no such device {id}")),
+            };
+        }
+        if m == "PUT" {
+            if !need("admin") { return deny("device-write"); }
+            let mut b = body_json.clone();
+            b["id"] = json!(id);
+            return match m4::upsert_device(&c, &b, &utc_now()) {
+                Ok(d) => { audit(state, &user.name, "device-upsert", id); resp(200, json!({"device": d})) }
+                Err(e) => err(400, e),
+            };
+        }
+        if m == "DELETE" {
+            if !need("admin") { return deny("device-delete"); }
+            return match m4::delete_device(&c, id) {
+                Ok(true) => { audit(state, &user.name, "device-delete", id); resp(200, json!({"deleted": id})) }
+                _ => err(404, format!("no such device {id}")),
+            };
+        }
+    }
+    // --- adapters / commands / overrides ---
+    if m == "GET" && route == "/api/v1/adapters" {
+        if !need("any") { return deny("adapters"); }
+        return resp(200, json!({"adapters": catalogue()}));
+    }
+    if m == "GET" && seg.len() == 4 && seg[..3] == ["api", "v1", "adapters"] {
+        if !need("any") { return deny("adapter"); }
+        return match adapter(seg[3]) {
+            Ok(a) => resp(200, json!({"adapter": a})),
+            Err(e) => err(404, e),
+        };
+    }
+    if m == "GET" && route == "/api/v1/capabilities" {
+        if !need("any") { return deny("capabilities"); }
+        return resp(200, m3::capability_matrix());
+    }
+    if m == "GET" && route == "/api/v1/commands" {
+        if !need("read") { return deny("commands"); }
+        let mut cmds = Vec::new();
+        for a in catalogue() {
+            for cmd in &a.commands {
+                cmds.push(json!({"adapter": a.id, "tier": a.tier, "profile": cmd.profile,
+                    "command": cmd.command, "parser": cmd.parser, "cost": cmd.cost,
+                    "sensitivity": cmd.sensitivity, "privilege": cmd.privilege}));
+            }
+        }
+        return resp(200, json!({"commands": cmds,
+            "note": "static catalogue only; custom commands banned v1 (D4)"}));
+    }
+    if route == "/api/v1/parser-overrides" {
+        if m == "GET" {
+            if !need("read") { return deny("overrides"); }
+            return resp(200, json!({"overrides": m4::list_overrides(&c).unwrap_or_default()}));
+        }
+        if m == "POST" {
+            if !need("admin") { return deny("override-write"); }
+            return match m4::put_override(&c, &body_json) {
+                Ok(v) => { audit(state, &user.name, "parser-override",
+                    body_json["name"].as_str().unwrap_or("")); resp(201, v) }
+                Err(e) => err(400, e),
+            };
+        }
+    }
+    // --- collect / runs ---
+    if m == "POST" && (route == "/api/v1/collect" || route == "/api/v1/runs/fixture") {
+        if !need("collect") { return deny("collect"); }
+        return match execute_collect(state, &body_json, &user.name, "manual") {
+            Ok(v) => resp(200, v),
+            Err((s, e)) => err(s, e),
+        };
+    }
+    if m == "GET" && route == "/api/v1/runs" {
+        if !need("read") { return deny("runs"); }
+        return resp(200, json!({"runs": m4::list_runs(&c).unwrap_or_default()}));
+    }
+    if m == "GET" && seg.len() >= 4 && seg[..3] == ["api", "v1", "runs"] {
+        if !need("read") && !need("consumer") { return deny("run"); }
+        let run_id = seg[3];
+        if seg.len() == 4 {
+            let run = m4::list_runs(&c).unwrap_or_default()
+                .into_iter().find(|r| r["run_id"] == run_id);
+            return match run { Some(r) => resp(200, json!({"run": r})),
+                None => err(404, format!("no such run {run_id}")) };
+        }
+        let export = m4::get_observed(&c, run_id).ok().flatten()
+            .or_else(|| load_finalized(state, run_id).ok());
+        return match (seg[4], export) {
+            ("observed", Some(e)) => resp(200, e),
+            ("manifest", Some(e)) => resp(200, json!({"manifest": e["manifest"]})),
+            _ => err(404, format!("run {run_id} not finalized / not pullable")),
+        };
+    }
+    // --- identify / repin / breaker ---
+    if m == "GET" && route == "/api/v1/identify" {
+        if !need("read") { return deny("identify"); }
+        let queue: Vec<Value> = m4::list_devices(&c).unwrap_or_default().into_iter()
+            .filter(|d| matches!(d["status"].as_str(), Some("provisional" | "quarantined" | "rejected")))
+            .collect();
+        return resp(200, json!({"queue": queue}));
+    }
+    if m == "POST" && seg.len() == 5 && seg[..3] == ["api", "v1", "identify"] {
+        if !need("collect") { return deny("identify-decide"); }
+        let (id, act) = (seg[3], seg[4]);
+        let (status, trust) = match act {
+            "confirm" => ("confirmed", Some("pinned")),
+            "reject" => ("rejected", None),
+            _ => return err(404, "confirm|reject".into()),
+        };
+        return match m4::set_device_status(&c, id, status, trust, &utc_now()) {
+            Ok(true) => { audit(state, &user.name, &format!("identify-{act}"),
+                &format!("{id} {}", body_json["reason"].as_str().unwrap_or("")));
+                resp(200, json!({"device": id, "status": status})) }
+            _ => err(404, format!("no such device {id}")),
+        };
+    }
+    if m == "POST" && route == "/api/v1/repin" {
+        if !need("admin") { return deny("repin"); }
+        let device_id = body_json["device_id"].as_str()
+            .or_else(|| body_json["device"].as_str()).unwrap_or("");
+        let fingerprint = body_json["fingerprint"].as_str().unwrap_or("");
+        let reason = body_json["reason"].as_str().unwrap_or("");
+        if fingerprint.is_empty() || reason.is_empty() {
+            return err(400, "repin needs fingerprint + reason (named user, audited)".into());
+        }
+        if let Ok(Some(d)) = m4::get_device(&c, device_id) {
+            let endpoint = format!("{}:{}", d["host"].as_str().unwrap_or(""),
+                d["port"].as_i64().unwrap_or(22));
+            let _ = m2::repin(state, &endpoint, fingerprint, &user.name, reason);
+            let _ = c.execute("UPDATE devices SET fingerprint=?2 WHERE id=?1",
+                rusqlite::params![device_id, fingerprint]);
+            let _ = m4::set_device_status(&c, device_id, "confirmed", Some("pinned"), &utc_now());
+        }
+        audit(state, &user.name, "repin", &format!("{device_id} {reason}"));
+        return resp(200, json!({"repinned": device_id, "audited": true, "identity_trust": "pinned"}));
+    }
+    if m == "POST" && route == "/api/v1/breaker/reset" {
+        if !need("admin") { return deny("breaker-reset"); }
+        let cred = body_json["cred_ref"].as_str().unwrap_or("");
+        let endpoint = body_json["endpoint"].as_str().unwrap_or("");
+        return match m2::breaker_reset(state, cred, endpoint, &user.name) {
+            Ok(()) => { audit(state, &user.name, "breaker-reset", endpoint);
+                        resp(200, json!({"breaker_reset": endpoint, "audited": true})) }
+            Err(e) => err(400, e),
+        };
+    }
+    // --- populator export / handoff / consumer queue ---
+    if m == "GET" && route == "/api/v1/exports/populator" {
+        if !need("consumer") && !need("read") { return deny("export"); }
+        let run_id = qparam("run_id").unwrap_or_default();
+        let export = m4::get_observed(&c, &run_id).ok().flatten()
+            .or_else(|| load_finalized(state, &run_id).ok());
+        return match export {
+            Some(v) => { audit(state, &user.name, "export-pull", &run_id); resp(200, v) }
+            None => err(404, format!("run {run_id} not finalized / not pullable")),
+        };
+    }
+    if m == "POST" && route == "/api/v1/handoff/populator" {
+        if !need("collect") { return deny("handoff"); }
+        let run_id = body_json["run_id"].as_str().unwrap_or("");
+        let export = m4::get_observed(&c, run_id).ok().flatten()
+            .or_else(|| load_finalized(state, run_id).ok());
+        return match export {
+            Some(v) => {
+                let hash = v["manifest"]["canonical_hash"].as_str().unwrap_or("").to_string();
+                match m4::record_handoff(&c, run_id, "populator", &hash, &user.name, &utc_now()) {
+                    Ok(h) => { audit(state, &user.name, "handoff-populator", run_id);
+                        let mut h = h; h["tier"] = v["manifest"]["tier"].clone(); resp(200, h) }
+                    Err(e) => err(500, e),
+                }
+            }
+            None => err(404, format!("run {run_id} not finalized")),
+        };
+    }
+    if m == "GET" && route == "/api/v1/handoffs" {
+        if !need("read") { return deny("handoffs"); }
+        return resp(200, json!({"handoffs": m4::list_handoffs(&c).unwrap_or_default()}));
+    }
+    if m == "GET" && route == "/api/v1/consumer/queue" {
+        if !need("consumer") && !need("read") { return deny("consumer-queue"); }
+        let who = if user.role == "consumer" { Some(user.name.as_str()) } else { None };
+        return resp(200, json!({"queue": m4::list_deliveries(&c, who).unwrap_or_default()}));
+    }
+    if m == "POST" && route == "/api/v1/consumer/pull" {
+        if !need("consumer") { return deny("consumer-pull"); }
+        let who = body_json["consumer"].as_str()
+            .filter(|_| user.role == "admin").unwrap_or(&user.name).to_string();
+        return match m4::pull_delivery(&c, &who, &utc_now()) {
+            Ok(Some(d)) => { audit(state, &user.name, "consumer-pull",
+                d["delivery_id"].as_str().unwrap_or("")); resp(200, d) }
+            Ok(None) => resp(200, json!({"delivery_id": Value::Null, "status": "empty"})),
+            Err(e) => err(500, e),
+        };
+    }
+    if m == "POST" && route == "/api/v1/consumer/ack" {
+        if !need("consumer") { return deny("consumer-ack"); }
+        let id = body_json["delivery_id"].as_str().unwrap_or("");
+        return match m4::ack_delivery(&c, id, &utc_now()) {
+            Ok(true) => { audit(state, &user.name, "consumer-ack", id);
+                          resp(200, json!({"acked": id})) }
+            _ => err(404, format!("no unacked delivery {id}")),
+        };
+    }
+    // --- jobs / schedules ---
+    if route == "/api/v1/jobs" {
+        if m == "GET" {
+            if !need("read") { return deny("jobs"); }
+            return resp(200, json!({"jobs": m4::list_jobs(&c).unwrap_or_default()}));
+        }
+        if m == "POST" {
+            if !need("collect") { return deny("job-create"); }
+            // enqueue = execute now (single binary, visible queue); status recorded
+            return match execute_collect(state, &body_json, &user.name, "queued") {
+                Ok(v) => resp(201, v), Err((s, e)) => err(s, e),
+            };
+        }
+    }
+    if seg.len() >= 4 && seg[..3] == ["api", "v1", "jobs"] {
+        let id = seg[3];
+        if m == "GET" && seg.len() == 4 {
+            if !need("read") { return deny("job"); }
+            return match m4::get_job(&c, id) {
+                Ok(Some(j)) => resp(200, json!({"job": j})),
+                _ => err(404, format!("no such job {id}")),
+            };
+        }
+        if m == "POST" && seg.len() == 5 && seg[4] == "cancel" {
+            if !need("collect") { return deny("job-cancel"); }
+            let job = m4::get_job(&c, id).ok().flatten();
+            return match job {
+                Some(j) if j["status"] == "queued" => {
+                    let _ = m4::update_job(&c, id, "cancelled", "", "by user", &utc_now());
+                    audit(state, &user.name, "job-cancel", id);
+                    resp(200, json!({"cancelled": id}))
+                }
+                Some(j) => err(409, format!("job {id} is {}, only queued can cancel", j["status"])),
+                None => err(404, format!("no such job {id}")),
+            };
+        }
+        if m == "POST" && seg.len() == 5 && seg[4] == "retry" {
+            if !need("collect") { return deny("job-retry"); }
+            let job = m4::get_job(&c, id).ok().flatten();
+            return match job {
+                Some(j) if j["status"] == "failed" => {
+                    let detail = j["detail"].as_str().unwrap_or("").to_lowercase();
+                    if detail.contains("authentication") || detail.contains("identify")
+                        || detail.contains("fingerprint") || detail.contains("quarantine") {
+                        return err(409, "never retry auth/identify/fingerprint failures".into());
+                    }
+                    let body = json!({"device_id": j["device_id"],
+                        "run_id": format!("run-retry-{}", now_unix())});
+                    match execute_collect(state, &body, &user.name, "retry") {
+                        Ok(v) => resp(200, v), Err((s, e)) => err(s, e),
+                    }
+                }
+                Some(j) => err(409, format!("job {id} is {}, only failed can retry", j["status"])),
+                None => err(404, format!("no such job {id}")),
+            };
+        }
+    }
+    if route == "/api/v1/schedules" {
+        if m == "GET" {
+            if !need("read") { return deny("schedules"); }
+            return resp(200, json!({"schedules": m4::list_schedules(&c).unwrap_or_default()}));
+        }
+        if m == "POST" {
+            if !need("admin") { return deny("schedule-write"); }
+            return match m4::upsert_schedule(&c, &body_json, now_unix()) {
+                Ok(s) => { audit(state, &user.name, "schedule-upsert",
+                    s["id"].as_str().unwrap_or("")); resp(201, json!({"schedule": s})) }
+                Err(e) => err(400, e),
+            };
+        }
+    }
+    if seg.len() >= 4 && seg[..3] == ["api", "v1", "schedules"] {
+        let id = seg[3];
+        if m == "PUT" && seg.len() == 4 {
+            if !need("admin") { return deny("schedule-write"); }
+            let mut b = body_json.clone(); b["id"] = json!(id);
+            return match m4::upsert_schedule(&c, &b, now_unix()) {
+                Ok(s) => resp(200, json!({"schedule": s})), Err(e) => err(400, e),
+            };
+        }
+        if m == "DELETE" && seg.len() == 4 {
+            if !need("admin") { return deny("schedule-delete"); }
+            let n = c.execute("DELETE FROM schedules WHERE id=?1", rusqlite::params![id])
+                .unwrap_or(0);
+            if n > 0 { audit(state, &user.name, "schedule-delete", id);
+                return resp(200, json!({"deleted": id})); }
+            return err(404, format!("no such schedule {id}"));
+        }
+        if m == "POST" && seg.len() == 5 && seg[4] == "run-now" {
+            if !need("collect") { return deny("schedule-run"); }
+            let sched = m4::list_schedules(&c).unwrap_or_default()
+                .into_iter().find(|s| s["id"] == id);
+            return match sched {
+                Some(s) => {
+                    let body = json!({"device_id": s["device_id"],
+                        "run_id": format!("run-sched-{id}-{}", now_unix())});
+                    let r = execute_collect(state, &body, &user.name, "scheduled");
+                    let _ = m4::mark_schedule_ran(&c, id, now_unix());
+                    match r { Ok(v) => resp(200, v), Err((st, e)) => err(st, e) }
+                }
+                None => err(404, format!("no such schedule {id}")),
+            };
+        }
+    }
+    if m == "POST" && route == "/api/v1/scheduler/tick" {
+        if !need("collect") { return deny("scheduler-tick"); }
+        return resp(200, scheduler_tick(state, &user.name));
+    }
+    // --- consumers / tokens ---
+    if route == "/api/v1/consumers" {
+        if !need("admin") { return deny("consumers"); }
+        if m == "GET" {
+            let list: Vec<Value> = users.iter().filter(|u| u.role == "consumer")
+                .map(|u| json!({"name": u.name, "role": u.role, "revoked": u.revoked})).collect();
+            return resp(200, json!({"consumers": list}));
+        }
+        if m == "POST" {
+            let name = body_json["name"].as_str().unwrap_or("");
+            let hash = body_json["token_hash"].as_str().unwrap_or("");
+            if name.is_empty() || hash.len() != 64 {
+                return err(400, "name + token_hash (sha256 hex) required; value never stored".into());
+            }
+            let mut users = users.clone();
+            if users.iter().any(|u| u.name == name) {
+                return err(409, format!("user {name} exists; rotate instead"));
+            }
+            users.push(User { name: name.into(), role: "consumer".into(),
+                token_hash: hash.into(), revoked: false });
+            let _ = save_users(users_path, &users);
+            audit(state, &user.name, "consumer-create", name);
+            return resp(201, json!({"consumer": name, "role": "consumer"}));
+        }
+    }
+    if m == "POST" && seg.len() == 5 && seg[..3] == ["api", "v1", "consumers"] {
+        if !need("admin") { return deny("consumer-admin"); }
+        let (name, act) = (seg[3], seg[4]);
+        let mut users = users.clone();
+        let Some(u) = users.iter_mut().find(|u| u.name == name && u.role == "consumer") else {
+            return err(404, format!("no such consumer {name}"));
+        };
+        match act {
+            "rotate" => {
+                let hash = body_json["new_token_hash"].as_str()
+                    .or_else(|| body_json["token_hash"].as_str()).unwrap_or("");
+                if hash.len() != 64 { return err(400, "new_token_hash sha256 hex required".into()); }
+                u.token_hash = hash.into(); u.revoked = false;
+            }
+            "revoke" => u.revoked = true,
+            _ => return err(404, "rotate|revoke".into()),
+        }
+        let _ = save_users(users_path, &users);
+        audit(state, &user.name, &format!("consumer-{act}"), name);
+        return resp(200, json!({"consumer": name, "action": act}));
+    }
+    if m == "POST" && (route == "/api/v1/tokens/rotate" || route == "/api/v1/tokens/revoke") {
+        if !need("admin") { return deny("tokens"); }
+        let name = body_json["name"].as_str().unwrap_or("");
+        let mut users = users.clone();
+        let Some(u) = users.iter_mut().find(|u| u.name == name) else {
+            return err(404, "no such user".into());
+        };
+        if route.ends_with("rotate") {
+            let hash = body_json["new_token_hash"].as_str().unwrap_or("");
+            if hash.len() != 64 { return err(400, "new_token_hash invalid".into()); }
+            u.token_hash = hash.into(); u.revoked = false;
+        } else { u.revoked = true; }
+        let _ = save_users(users_path, &users);
+        audit(state, &user.name, if route.ends_with("rotate") { "token-rotate" } else { "token-revoke" }, name);
+        return resp(200, json!({"user": name}));
+    }
+    // --- settings / audit / raw ---
+    if route == "/api/v1/settings" {
+        if m == "GET" {
+            if !need("read") { return deny("settings"); }
+            return resp(200, json!({"settings": m4::get_settings(&c).unwrap_or(json!({})),
+                "roles": ["admin", "operator", "viewer", "consumer"]}));
+        }
+        if m == "PUT" {
+            if !need("admin") { return deny("settings-write"); }
+            return match m4::put_settings(&c, &body_json) {
+                Ok(s) => { audit(state, &user.name, "settings-update", "");
+                           resp(200, json!({"settings": s})) }
+                Err(e) => err(400, e),
+            };
+        }
+    }
+    if m == "GET" && route == "/api/v1/audit" {
+        if !need("admin") { return deny("audit"); }
+        return match audit_verify(state) {
+            Ok(n) => resp(200, json!({"entries": n, "chain": "ok",
+                "recent": m4::list_audit(&c, 50).unwrap_or_default()})),
+            Err(e) => err(409, e),
+        };
+    }
+    if seg.len() == 4 && seg[..3] == ["api", "v1", "raw"] {
+        let run_id = seg[3];
+        if m == "POST" {
+            if !need("collect") { return deny("raw-store"); }
+            let retention = m4::get_settings(&c).ok()
+                .and_then(|s| s["raw_retention_days"].as_str().and_then(|v| v.parse().ok()))
+                .unwrap_or(7);
+            return match m4::store_raw(&c, state, run_id,
+                body_json["raw_text"].as_str().unwrap_or(""), retention, &utc_now(), now_unix()) {
+                Ok(v) => { audit(state, &user.name, "raw-store", run_id); resp(201, v) }
+                Err(e) => err(400, e),
+            };
+        }
+        if m == "GET" {
+            if !need("admin") { return deny("raw-read"); }
+            return match m4::read_raw(&c, state, run_id, now_unix()) {
+                Ok(v) => { audit(state, &user.name, "raw-read", run_id); resp(200, v) }
+                Err(e) => err(404, e),
+            };
+        }
+        if m == "DELETE" {
+            if !need("admin") { return deny("raw-delete"); }
+            return match m4::delete_raw(&c, run_id) {
+                Ok(true) => { audit(state, &user.name, "raw-delete", run_id);
+                              resp(200, json!({"deleted": run_id})) }
+                _ => err(404, format!("no raw for {run_id}")),
+            };
+        }
+    }
+    err(404, "not found".into())
 }
 
 fn main() -> ExitCode {

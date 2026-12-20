@@ -1,0 +1,180 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ForgeHarvest — read-only collector</title>
+<style>
+:root{--bg:#0f172a;--card:#1e293b;--ink:#e2e8f0;--mut:#94a3b8;--acc:#38bdf8;--ok:#4ade80;--warn:#fbbf24;--bad:#f87171}
+*{box-sizing:border-box}body{margin:0;font:14px system-ui,sans-serif;background:var(--bg);color:var(--ink)}
+header{display:flex;gap:12px;align-items:center;padding:12px 18px;background:#020617;flex-wrap:wrap}
+h1{font-size:18px;margin:0}.badge{padding:2px 8px;border-radius:99px;background:#334155;font-size:12px}
+.badge.lab{background:#14532d}.badge.fixture{background:#713f12}.badge.quarantine{background:#7f1d1d}
+nav{display:flex;gap:6px;flex-wrap:wrap;padding:10px 18px}nav button{background:var(--card);color:var(--ink);
+border:1px solid #334155;border-radius:8px;padding:7px 12px;cursor:pointer}nav button.on{background:var(--acc);color:#082f49;font-weight:700}
+main{padding:6px 18px 30px}.card{background:var(--card);border-radius:12px;padding:16px;margin:10px 0;overflow:auto}
+table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #334155;vertical-align:top}
+input,select,textarea{background:#0b1220;color:var(--ink);border:1px solid #475569;border-radius:8px;padding:7px;margin:3px}
+button.act{background:var(--acc);color:#082f49;border:0;border-radius:8px;padding:7px 12px;font-weight:700;cursor:pointer;margin:3px}
+button.ghost{background:#334155;color:var(--ink);border:0;border-radius:8px;padding:6px 10px;cursor:pointer;margin:2px}
+pre{white-space:pre-wrap;word-break:break-word;color:#cbd5e1}.mut{color:var(--mut)}.err{color:var(--bad)}.ok{color:var(--ok)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}.num{font-size:28px;font-weight:800}
+</style></head><body>
+<header><h1>ForgeHarvest</h1><span class="badge">read-only collector</span>
+<span class="badge fixture">tier honest: fixture ≠ lab ≠ device-verified</span>
+<span id="who" class="mut"></span>
+<span style="flex:1"></span>
+<input id="token" type="password" placeholder="Bearer token" size="26">
+<button class="act" onclick="login()">Sign in</button></header>
+<nav id="nav"></nav><main id="main"><div class="card">Sign in with your token. Every screen below is an API client — same actions exist in OpenAPI.</div></main>
+<script>
+const SCREENS=["Dashboard","Devices","Adapters","Collect","Identify","Commands","Observed","Populator","Jobs","Consumers","Settings"];
+let cur="Dashboard";
+const tok=()=>sessionStorage.getItem("fh_token")||"";
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+async function api(method,path,body){
+  const r=await fetch(path,{method,headers:{"Authorization":"Bearer "+tok(),"X-Harvest-Request":"1","Content-Type":"application/json"},
+    body:body?JSON.stringify(body):undefined});
+  const t=await r.text(); let j; try{j=JSON.parse(t)}catch{j={raw:t}}
+  if(!r.ok) throw new Error(r.status+" "+(j.error||t));
+  return j;
+}
+function nav(){document.getElementById("nav").innerHTML=SCREENS.map(s=>
+ `<button class="${s===cur?'on':''}" onclick="go('${s}')">${s}</button>`).join("")}
+async function login(){sessionStorage.setItem("fh_token",document.getElementById("token").value.trim());
+  try{const h=await api("GET","/api/v1/health");
+    document.getElementById("who").textContent=h.user+" · "+h.role+" · v"+h.version; go("Dashboard");
+  }catch(e){show(`<p class="err">${esc(e.message)}</p>`)}}
+function show(html){document.getElementById("main").innerHTML=html}
+function table(rows,cols){if(!rows.length)return '<p class="mut">none yet</p>';
+  return `<table><tr>${cols.map(c=>`<th>${esc(c)}</th>`).join("")}</tr>`+
+   rows.map(r=>`<tr>${cols.map(c=>`<td>${esc(typeof r[c]==="object"?JSON.stringify(r[c]):r[c])}</td>`).join("")}</tr>`).join("")+"</table>"}
+async function go(s){cur=s;nav();show('<div class="card">loading…</div>');
+  try{await VIEWS[s]()}catch(e){show(`<div class="card"><p class="err">${esc(e.message)}</p>
+    <p class="mut">403 = your role cannot do this (server-side RBAC). 401 = sign in again.</p></div>`)}}
+const VIEWS={
+async Dashboard(){const d=await api("GET","/api/v1/dashboard");
+  show(`<div class="grid">${[["Devices",d.devices],["Runs",d.runs],["Jobs queued",d.jobs_queued],
+    ["Quarantined",d.quarantined],["Schedules",d.schedules],["Deliveries queued",d.deliveries_queued]]
+    .map(([k,v])=>`<div class="card"><div class="num">${esc(v)}</div><div class="mut">${esc(k)}</div></div>`).join("")}</div>
+   <div class="card"><h3>Runs by tier (never upgraded)</h3>${table(d.runs_by_tier,["tier","count"])}</div>
+   <div class="card"><h3>Governance</h3><pre>${esc(JSON.stringify(d.governance,null,2))}</pre></div>`)},
+async Devices(){const d=await api("GET","/api/v1/devices");
+  show(`<div class="card"><h3>Devices</h3>${table(d.devices,["id","name","host","port","adapter","transport","status","identity_trust","tier"])}
+   <p class="mut">Credential values are never stored — env:/vault: refs only.</p></div>
+   <div class="card"><h3>Add / update device (admin)</h3>
+   <input id="d_id" placeholder="id"><input id="d_name" placeholder="name"><input id="d_host" placeholder="host">
+   <input id="d_port" placeholder="port" value="22" size="6">
+   <input id="d_adapter" placeholder="adapter or auto" value="auto">
+   <select id="d_transport"><option>fixture</option><option>ssh</option><option>snmp</option><option>rest</option></select>
+   <input id="d_user" placeholder="username"><input id="d_cred" placeholder="cred_ref env:VAR">
+   <input id="d_dir" placeholder="fixture_dir"><button class="act" onclick="saveDevice()">Save device</button></div>`)},
+async Adapters(){const d=await api("GET","/api/v1/adapters");const c=await api("GET","/api/v1/capabilities");
+  show(`<div class="card"><h3>Adapters</h3>${table(d.adapters.map(a=>({id:a.id,vendor:a.vendor,os:a.os,
+    commands:a.commands.length,session_init:(a.session_init||[]).join("; ")})),["id","vendor","os","commands","session_init"])}</div>
+   <div class="card"><h3>Capability matrix (tier per vendor)</h3><pre>${esc(JSON.stringify(c,null,2))}</pre></div>`)},
+async Collect(){const d=await api("GET","/api/v1/devices");
+  show(`<div class="card"><h3>Collect (operator/admin) — read-only catalogue only, custom commands banned</h3>
+   <select id="c_dev">${d.devices.map(x=>`<option>${esc(x.id)}</option>`).join("")}</select>
+   <button class="act" onclick="collectDev()">Collect device</button>
+   <hr><input id="c_adapter" placeholder="fixture adapter" value="arista-eos">
+   <input id="c_dir" placeholder="fixture dir" value="fixtures/eos">
+   <input id="c_run" placeholder="run id">
+   <button class="act" onclick="collectFixture()">Collect fixture</button>
+   <div id="c_out"></div></div>`)},
+async Identify(){const d=await api("GET","/api/v1/identify");
+  show(`<div class="card"><h3>Identify / quarantine queue</h3>
+   <p class="mut">Provisional auto-assign (D3). Human confirm for first trusted identity; re-pin is admin + reason.</p>
+   ${d.queue.length?`<table><tr><th>id</th><th>adapter</th><th>status</th><th>trust</th><th>actions</th></tr>
+   ${d.queue.map(x=>`<tr><td>${esc(x.id)}</td><td>${esc(x.adapter)}</td><td><span class="badge quarantine">${esc(x.status)}</span></td>
+   <td>${esc(x.identity_trust)}</td><td>
+   <button class="ghost" onclick="identifyAct('${esc(x.id)}','confirm')">Confirm</button>
+   <button class="ghost" onclick="identifyAct('${esc(x.id)}','reject')">Reject</button>
+   <button class="ghost" onclick="repin('${esc(x.id)}')">Re-pin…</button></td></tr>`).join("")}</table>`
+   :'<p class="ok">queue empty</p>'}</div>`)},
+async Commands(){const d=await api("GET","/api/v1/commands");const o=await api("GET","/api/v1/parser-overrides");
+  show(`<div class="card"><h3>Commands + parsers (static catalogue)</h3>
+   ${table(d.commands,["adapter","profile","command","parser","cost","sensitivity"])}</div>
+   <div class="card"><h3>Parser overrides (parse-only, versioned; use demotes tier)</h3>
+   <pre>${esc(JSON.stringify(o.overrides,null,2))}</pre></div>`)},
+async Observed(){const d=await api("GET","/api/v1/runs");
+  show(`<div class="card"><h3>Runs — observed + manifest</h3>
+   ${d.runs.length?`<table><tr><th>run</th><th>adapter</th><th>tier</th><th>status</th><th>hash</th><th></th></tr>
+   ${d.runs.map(r=>`<tr><td>${esc(r.run_id)}</td><td>${esc(r.adapter)}</td>
+   <td><span class="badge ${esc(r.tier)}">${esc(r.tier)}</span></td><td>${esc(r.status)}</td>
+   <td>${esc(String(r.canonical_hash).slice(0,16))}…</td>
+   <td><button class="ghost" onclick="viewRun('${esc(r.run_id)}')">Observed+manifest</button></td></tr>`).join("")}</table>`
+   :'<p class="mut">no runs yet — Collect first</p>'}<div id="o_out"></div></div>`)},
+async Populator(){const d=await api("GET","/api/v1/runs");const h=await api("GET","/api/v1/handoffs");
+  show(`<div class="card"><h3>Populator handoff (pull model — Harvest never pushes into Populator/ForgeSoT)</h3>
+   <select id="p_run">${d.runs.map(r=>`<option>${esc(r.run_id)}</option>`).join("")}</select>
+   <button class="act" onclick="handoff()">Prepare handoff</button>
+   <button class="ghost" onclick="pullExport()">Pull export JSON</button>
+   <div id="p_out"></div></div>
+   <div class="card"><h3>Handoffs</h3>${table(h.handoffs,["id","run_id","target","status","actor"])}</div>`)},
+async Jobs(){const j=await api("GET","/api/v1/jobs");const s=await api("GET","/api/v1/schedules");
+  const dev=await api("GET","/api/v1/devices");
+  show(`<div class="card"><h3>Jobs</h3>${table(j.jobs,["id","device_id","kind","status","run_id","detail","attempts"])}
+   <button class="act" onclick="tick()">Run due schedules now (tick)</button></div>
+   <div class="card"><h3>Schedules — Harvest owns schedule (D5)</h3>
+   ${table(s.schedules,["id","name","device_id","interval_secs","enabled","next_run_unix","last_run_unix"])}
+   <input id="s_id" placeholder="schedule id"><select id="s_dev">${dev.devices.map(x=>`<option>${esc(x.id)}</option>`).join("")}</select>
+   <input id="s_int" placeholder="interval secs ≥60" value="3600" size="8">
+   <button class="act" onclick="saveSchedule()">Save schedule (admin)</button></div>`)},
+async Consumers(){let c;try{c=await api("GET","/api/v1/consumers")}catch(e){c={consumers:[],note:e.message}}
+  const q=await api("GET","/api/v1/consumer/queue").catch(e=>({queue:[],note:e.message}));
+  show(`<div class="card"><h3>Consumers (admin; token hashes never shown, values never stored)</h3>
+   ${table(c.consumers||[],["name","role","revoked"])}<p class="mut">${esc(c.note||"")}</p>
+   <input id="u_name" placeholder="consumer name"><input id="u_hash" placeholder="sha256(token) hex" size="40">
+   <button class="act" onclick="saveConsumer()">Create consumer</button></div>
+   <div class="card"><h3>Delivery queue — pull + ack</h3>${table(q.queue||[],["id","consumer","run_id","status"])}
+   <button class="act" onclick="pull()">Pull next</button><div id="q_out"></div></div>`)},
+async Settings(){const s=await api("GET","/api/v1/settings");const g=await api("GET","/api/v1/governance");
+  let a={};try{a=await api("GET","/api/v1/audit")}catch(e){a={note:e.message}}
+  show(`<div class="card"><h3>Settings / roles</h3><pre>${esc(JSON.stringify(s.settings,null,2))}</pre>
+   <p class="mut">Roles: admin (devices/schedules/consumers/settings/repin/raw) · operator (collect/confirm) ·
+   viewer (read) · consumer (pull/ack/export). Raw opt-in default is locked off (D1).</p>
+   <input id="set_ret" placeholder="raw retention days 1-90" size="10">
+   <button class="act" onclick="saveSettings()">Save retention (admin)</button></div>
+   <div class="card"><h3>Governance</h3><pre>${esc(JSON.stringify(g,null,2))}</pre></div>
+   <div class="card"><h3>Audit (admin, hash-chained)</h3><pre>${esc(JSON.stringify(a,null,2))}</pre></div>`)},
+};
+async function saveDevice(){try{await api("POST","/api/v1/devices",{id:v("d_id"),name:v("d_name"),host:v("d_host"),
+  port:+v("d_port"),adapter:v("d_adapter"),transport:v("d_transport"),username:v("d_user"),
+  cred_ref:v("d_cred"),fixture_dir:v("d_dir")});go("Devices")}catch(e){alert(e.message)}}
+const v=id=>document.getElementById(id).value.trim();
+async function collectDev(){const o=document.getElementById("c_out");o.innerHTML="collecting…";
+  try{const r=await api("POST","/api/v1/collect",{device_id:v("c_dev")});
+  o.innerHTML=`<p class="ok">job ${esc(r.job.id)} ${esc(r.job.status)} run ${esc(r.run_id||"")} tier ${esc(r.tier||"")}</p>`}
+  catch(e){o.innerHTML=`<p class="err">${esc(e.message)}</p>`}}
+async function collectFixture(){const o=document.getElementById("c_out");
+  try{const r=await api("POST","/api/v1/collect",{adapter:v("c_adapter"),dir:v("c_dir"),
+    run_id:v("c_run")||undefined});
+  o.innerHTML=`<p class="ok">run ${esc(r.run_id)} tier ${esc(r.tier)} hash ${esc(String(r.canonical_hash).slice(0,16))}…</p>`}
+  catch(e){o.innerHTML=`<p class="err">${esc(e.message)}</p>`}}
+async function identifyAct(id,act){try{await api("POST",`/api/v1/identify/${id}/${act}`,{reason:"gui"});go("Identify")}catch(e){alert(e.message)}}
+async function repin(id){const fp=prompt("New fingerprint SHA256:…");if(!fp)return;
+  const reason=prompt("Reason (audited)");if(!reason)return;
+  try{await api("POST","/api/v1/repin",{device_id:id,fingerprint:fp,reason});go("Identify")}catch(e){alert(e.message)}}
+async function viewRun(id){const o=document.getElementById("o_out");
+  const e=await api("GET",`/api/v1/runs/${id}/observed`);
+  o.innerHTML=`<h4>${esc(id)} — tier ${esc(e.manifest.tier)} trust ${esc(e.manifest.identity_trust)}</h4>
+   <pre>${esc(JSON.stringify(e,null,2))}</pre>`}
+async function handoff(){try{const r=await api("POST","/api/v1/handoff/populator",{run_id:v("p_run")});
+  document.getElementById("p_out").innerHTML=`<p class="ok">${esc(r.id)} ${esc(r.status)} — ${esc(r.note)}</p>`}
+  catch(e){alert(e.message)}}
+async function pullExport(){const e=await api("GET",`/api/v1/exports/populator?run_id=${encodeURIComponent(v("p_run"))}`);
+  document.getElementById("p_out").innerHTML=`<pre>${esc(JSON.stringify(e.manifest,null,2))}</pre>`}
+async function tick(){try{const r=await api("POST","/api/v1/scheduler/tick",{});
+  alert("tick ran "+r.ran.length+" schedule(s)");go("Jobs")}catch(e){alert(e.message)}}
+async function saveSchedule(){try{await api("POST","/api/v1/schedules",{id:v("s_id"),device_id:v("s_dev"),
+  interval_secs:+v("s_int")});go("Jobs")}catch(e){alert(e.message)}}
+async function saveConsumer(){try{await api("POST","/api/v1/consumers",{name:v("u_name"),
+  token_hash:v("u_hash")});go("Consumers")}catch(e){alert(e.message)}}
+async function pull(){try{const r=await api("POST","/api/v1/consumer/pull",{});
+  document.getElementById("q_out").innerHTML=r.delivery_id?
+   `<p class="ok">pulled ${esc(r.delivery_id)} run ${esc(r.run_id)} tier ${esc(r.export?.manifest?.tier||"")}
+    <button class="ghost" onclick="ack('${esc(r.delivery_id)}')">Ack</button></p>`
+   :'<p class="mut">queue empty</p>'}catch(e){alert(e.message)}}
+async function ack(id){await api("POST","/api/v1/consumer/ack",{delivery_id:id});go("Consumers")}
+async function saveSettings(){try{await api("PUT","/api/v1/settings",
+  {raw_retention_days:v("set_ret")});go("Settings")}catch(e){alert(e.message)}}
+nav(); if(tok()) login();
+</script></body></html>

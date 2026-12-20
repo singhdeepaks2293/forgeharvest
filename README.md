@@ -1,15 +1,64 @@
-# ForgeHarvest (working name) — M3 more vendors + SNMP
+# ForgeHarvest (working name) — M4 GUI/API ops
 
 Separate read-only network collector. **M1 = schema + fixture +
 Populator contract + authenticated API. M2 = SSH lab EOS/IOS-XE.
 M3 = NX-OS/Junos/SR OS/SR Linux/FortiOS/PAN-OS adapters + SNMP +
-eAPI structured + parser overrides.**
+eAPI structured + parser overrides. M4 = GUI/API ops completion.**
 Plan v2.1 agreed 3/3 (Muse + Qwen4-Max + ChatGPT), 2026-12-20.
 Owner: Deepak Singh. Contributor: Muse.
 
+## M4 GUI/API ops (verified this machine)
+- `serve` = GUI + API, `serve --no-ui` = API only (GUI 404, API same).
+  GUI is an API client: 11 screens (Dashboard, Devices, Adapters,
+  Collect, Identify, Commands, Observed, Populator, Jobs, Consumers,
+  Settings); **every GUI action has an API route** — 56 routes /
+  45 OpenAPI paths at `GET /api/openapi.json` (route table is the
+  single source for OpenAPI).
+- **SQLite persistence** (`<state-dir>/forgeharvest.db`): devices,
+  jobs, runs, observed exports, audit, schedules, consumer
+  deliveries, handoffs, settings, raw evidence, parser overrides.
+  Pre-M4 finalized export files are imported on startup; data
+  survives restart (E2E proves GUI mode then `--no-ui` restart).
+- Auth/RBAC server-side on every API request (loopback included):
+  admin (devices/schedules/consumers/settings/re-pin/raw),
+  operator (collect/confirm/reject/handoff), viewer (read),
+  consumer (pull/ack/export only). CSRF header + Origin + Host
+  DNS-rebinding defence; token rotate/revoke; hashes only at rest.
+- Collect from GUI/API: fixture device, SSH device (real M2/M3 SSH
+  path, tier `lab` only for actual drone sessions), SNMP device.
+  Job queued/running/done/failed, per-device single-flight,
+  cancel queued, retry failed (never auth/identify/fingerprint).
+- Schedule: Harvest owns it (D5); background scheduler thread +
+  `POST /api/v1/scheduler/tick`; scheduled collect is read-only and
+  never triggers Populator apply/ticket. Interval >=60s.
+- Identify/quarantine queue with confirm/reject; re-pin admin +
+  fingerprint + reason, audited; breaker reset admin, audited.
+- Consumers: create/rotate/revoke (token hash in, value never
+  stored/shown), delivery queue, pull finalized export + ack
+  (second ack 404). Populator handoff is pull-model: Harvest never
+  pushes into Populator/ForgeSoT.
+- Raw evidence opt-in only (D1, default locked off in settings):
+  redacted before storage, AES-256-GCM ciphertext in SQLite,
+  hash-ref only, admin read audited, retention expiry deletes.
+- Tests: cargo **38/38** (M1 13 + M2 9 + M3 11 + M4 5);
+  E2E M4 **48/48** both modes; E2E M1 **27/27** regression.
+- Screenshots: `evidence/m4-screenshots/gui-*.png` (11) rendered
+  from live API data — headless Chromium is policy-blocked in this
+  VM, so these are labelled rendered, not browser-captured;
+  `scripts/screenshot_m4.mjs` does true CDP browser capture on a
+  normal Linux box. Dockerfile added, **not build-verified**.
+
+### Replicate M4 (simple steps)
+1. `export PATH=$HOME/.cargo/bin:$PATH && cargo test --offline`
+2. `python3 scripts/e2e_m4.py`
+3. Make a users file with token hashes only (see e2e_m4.py for shape),
+   then `./target/debug/forgeharvest serve --bind 127.0.0.1:8790
+   --users /tmp/fh-users.json --state-dir /tmp/fh-state`
+4. Open http://127.0.0.1:8790/ , paste token, Sign in.
+   API-only: add `--no-ui`. OpenAPI: `GET /api/openapi.json` + Bearer.
+
 ## Verified (lab, this machine)
-- `cargo test --offline` **33/33** (M1 13 + M2 9 + M3 11);
-  E2E M1 **27/27**, M2 **28/28**, M3 **32/32**.
+- M3: cargo 33/33; E2E M1 27/27, M2 28/28, M3 32/32 (M4 counts above).
 - **M3 tiers per vendor:** Junos + FortiOS **lab** (live drone SSH
   collect, identify auto, sections observed; Junos neighbours
   `unsupported` on drone, FortiOS vlans/vrfs/neighbours unsupported);
@@ -61,7 +110,7 @@ Owner: Deepak Singh. Contributor: Muse.
   successful jump collect is **unverified**.
 - Vault is env-ref only (no LightVault/molecule lease API yet);
   device account scope stamped unknown/broader-possible.
-- No NETCONF/gNMI, no GUI (M4), config-backup absent v1 (D7),
+- No NETCONF/gNMI, config-backup absent v1 (D7),
   custom commands banned v1 (D4), raw parsed-only default (D1).
 
 ## Replicate (simple steps)
@@ -86,7 +135,8 @@ cd ../forgesot-populator && cargo run --offline -- plan \
 ```
 
 ## Gaps / next gates
-M4 GUI/API ops, SNMPv3 wire + real agent, successful jump
-verification, true pcap on owner's server, real-device access —
+M5 scale/soak, SNMPv3 wire + real agent, successful jump
+verification, true pcap on owner's server, real-device access,
+browser-captured GUI screenshots, Dockerfile build verification —
 each needs owner say-so.
 Working name; re-check before relying on it as final.
