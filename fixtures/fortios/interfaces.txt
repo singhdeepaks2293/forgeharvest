@@ -1,0 +1,5 @@
+== [ port1 ]
+name: port1 mode: static ip: 10.6.0.1 255.255.255.0 status: up type: physical mtu: 1500 role: wan
+== [ port2 ]
+name: port2 mode: static ip: 10.6.1.1 255.255.255.0 status: down type: physical mtu: 1500 role: lan
+fgt-pune-01 #

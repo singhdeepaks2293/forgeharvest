@@ -1,0 +1,5 @@
+System Name : sros-pune-01
+System Type : 7750 SR-1
+Software Version : 23.10.R1
+Serial Number : NS1234567
+sros-pune-01#

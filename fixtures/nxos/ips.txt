@@ -1,0 +1,3 @@
+Interface Address Kind
+Vlan10 10.2.0.1/24 static
+nx-pune-01#

@@ -1,0 +1,3 @@
+Interface Address Kind
+system 10.4.0.1/32 static
+sros-pune-01#

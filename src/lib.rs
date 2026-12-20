@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const SCHEMA: &str = "observed/1";
-pub const VERSION: &str = "0.2.0";
+pub const VERSION: &str = "0.3.0";
 pub mod m2;
+pub mod m3;
+pub mod snmp;
 pub mod ssh;
 pub const MAX_OUTPUT_BYTES: usize = 1_000_000;
 pub const MAX_OUTPUT_LINES: usize = 50_000;
@@ -245,6 +247,89 @@ pub fn catalogue() -> Vec<AdapterSpec> {
                 cmd("neighbours", "show lldp neighbors", "iosxe_neighbours_v2"),
             ],
         },
+        AdapterSpec {
+            id: "cisco-nxos".into(), vendor: "Cisco".into(), os: "NX-OS".into(),
+            version: "1".into(), tier: "fixture".into(),
+            transports: vec!["fixture".into(), "snmp".into()],
+            session_init: vec!["terminal length 0".into()],
+            supported_sections: sections(true),
+            commands: vec![
+                cmd("inventory", "show version", "nxos_version_v1"),
+                cmd("interfaces", "show interface brief", "nxos_interfaces_v1"),
+                cmd("ips", "show ip interface brief", "nxos_ips_v1"),
+                cmd("vlans", "show vlan brief", "nxos_vlans_v1"),
+                cmd("vrfs", "show vrf", "nxos_vrfs_v1"),
+                cmd("neighbours", "show lldp neighbors", "nxos_neighbours_v1"),
+            ],
+        },
+        AdapterSpec {
+            id: "juniper-junos".into(), vendor: "Juniper".into(), os: "Junos".into(),
+            version: "1".into(), tier: "lab".into(),
+            transports: vec!["fixture".into(), "ssh".into(), "snmp".into()],
+            session_init: vec!["set cli screen-length 0".into()],
+            supported_sections: sections(true),
+            commands: vec![
+                cmd("inventory", "show version", "junos_version_v1"),
+                cmd("inventory", "show chassis hardware", "junos_chassis_v1"),
+                cmd("interfaces", "show interfaces terse", "junos_interfaces_v1"),
+                cmd("ips", "show interfaces terse", "junos_ips_v1"),
+                cmd("vlans", "show vlans", "junos_vlans_v1"),
+                cmd("vrfs", "show route instance", "junos_vrfs_v1"),
+                cmd("neighbours", "show lldp neighbors", "junos_neighbours_v1"),
+            ],
+        },
+        AdapterSpec {
+            id: "nokia-sros".into(), vendor: "Nokia".into(), os: "SR OS".into(),
+            version: "1".into(), tier: "fixture".into(),
+            transports: vec!["fixture".into(), "snmp".into()],
+            session_init: vec![],
+            supported_sections: vec!["inventory".into(),"interfaces".into(),"ips".into(),"vrfs".into()],
+            commands: vec![
+                cmd("inventory", "show system information", "sros_system_v1"),
+                cmd("interfaces", "show port", "sros_port_v1"),
+                cmd("ips", "show router interface", "sros_ips_v1"),
+                cmd("vrfs", "show router route-table", "sros_vrfs_v1"),
+            ],
+        },
+        AdapterSpec {
+            id: "nokia-srlinux".into(), vendor: "Nokia".into(), os: "SR Linux".into(),
+            version: "1".into(), tier: "fixture".into(),
+            transports: vec!["fixture".into()],
+            session_init: vec![],
+            supported_sections: vec!["inventory".into(),"interfaces".into(),"ips".into(),"vrfs".into(),"neighbours".into()],
+            commands: vec![
+                cmd("inventory", "info from state platform information", "srl_platform_v1"),
+                cmd("interfaces", "info from state interface", "srl_interfaces_v1"),
+                cmd("ips", "info from state network-instance", "srl_ips_v1"),
+                cmd("vrfs", "info from state network-instance", "srl_vrfs_v1"),
+                cmd("neighbours", "info from state system lldp neighbor", "srl_neighbours_v1"),
+            ],
+        },
+        AdapterSpec {
+            id: "fortinet-fortios".into(), vendor: "Fortinet".into(), os: "FortiOS".into(),
+            version: "1".into(), tier: "lab".into(),
+            transports: vec!["fixture".into(), "ssh".into(), "snmp".into()],
+            session_init: vec![],
+            supported_sections: vec!["inventory".into(),"interfaces".into(),"ips".into()],
+            commands: vec![
+                cmd("inventory", "get system status", "fortios_status_v1"),
+                cmd("interfaces", "get system interface", "fortios_interfaces_v1"),
+                cmd("ips", "get system interface", "fortios_ips_v1"),
+            ],
+        },
+        AdapterSpec {
+            id: "paloalto-panos".into(), vendor: "Palo Alto".into(), os: "PAN-OS".into(),
+            version: "1".into(), tier: "fixture".into(),
+            transports: vec!["fixture".into(), "snmp".into(), "rest".into()],
+            session_init: vec!["set cli pager off".into()],
+            supported_sections: vec!["inventory".into(),"interfaces".into(),"ips".into(),"vrfs".into()],
+            commands: vec![
+                cmd("inventory", "show system info", "panos_info_v1"),
+                cmd("interfaces", "show interface all", "panos_interfaces_v1"),
+                cmd("ips", "show interface all", "panos_ips_v1"),
+                cmd("vrfs", "show virtual-router", "panos_vrfs_v1"),
+            ],
+        },
     ]
 }
 pub fn adapter(id: &str) -> Result<AdapterSpec, String> {
@@ -257,6 +342,9 @@ pub fn adapter(id: &str) -> Result<AdapterSpec, String> {
 /// Catalogue lint: write paths, pipe-writes, debug, config-backup banned v1.
 pub fn lint_command(command: &str) -> Result<(), String> {
     let c = command.to_lowercase();
+    if c == "set cli screen-length 0" || c == "set cli pager off" {
+        return Ok(()); // catalogued session-init exceptions (paging), plan v2.1
+    }
     for bad in [
         "| redirect", "| append", "| tee", "| save", "copy ", "write", "save",
         "debug", "configure", "config terminal", "erase", "reload", "delete",
@@ -266,7 +354,8 @@ pub fn lint_command(command: &str) -> Result<(), String> {
             return Err(format!("command rejected by read-only lint: {command}"));
         }
     }
-    if !(c.starts_with("show ") || c.starts_with("get ") || c.starts_with("terminal ")) {
+    if !(c.starts_with("show ") || c.starts_with("get ") || c.starts_with("terminal ")
+        || c.starts_with("info from state ")) {
         return Err(format!("command not in show/get allowlist: {command}"));
     }
     Ok(())

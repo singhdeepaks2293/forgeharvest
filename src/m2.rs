@@ -12,6 +12,9 @@ pub const PROFILES: [&str; 6] = ["inventory", "interfaces", "ips", "vlans", "vrf
 /// Commands per adapter/profile. Static catalogue only; no device-derived
 /// interpolation anywhere (plan §3). Session-init is separate.
 pub fn profile_commands(adapter_id: &str, profile: &str) -> Vec<&'static str> {
+    if matches!(adapter_id, "juniper-junos" | "fortinet-fortios") {
+        return crate::m3::profile_commands(adapter_id, profile);
+    }
     match (adapter_id, profile) {
         ("arista-eos", "inventory") => vec!["show version", "show hostname", "show inventory"],
         ("cisco-iosxe", "inventory") => vec!["show version", "show inventory"],
@@ -35,6 +38,8 @@ pub fn identify(version_text: &str) -> Result<&'static str, String> {
     match (eos, ios) {
         (true, false) => Ok("arista-eos"),
         (false, true) => Ok("cisco-iosxe"),
+        (false, false) => crate::m3::identify_m3(t)
+            .map_err(|_| "identify ambiguous: quarantine, never guessed".to_string()),
         _ => Err("identify ambiguous: quarantine, never guessed".into()),
     }
 }

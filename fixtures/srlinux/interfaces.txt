@@ -1,0 +1,4 @@
+Interface Admin Oper MTU Mode VLANs VRF Description
+ethernet-1/1 up up 9232 routed - default uplink
+ethernet-1/2 up down 1500 routed - default spare
+srl-pune-01#

@@ -1,0 +1,3 @@
+Interface Address Kind
+ethernet1/1 10.7.1.1/30 static
+pan-pune-01>

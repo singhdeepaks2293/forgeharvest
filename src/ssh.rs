@@ -198,9 +198,10 @@ impl SshSession {
     fn prompt_at_end(buf: &str) -> bool {
         let last = buf.lines().last().unwrap_or("").trim_end();
         // hostname# / hostname> prompt, no spaces
-        !last.is_empty() && !last.contains(' ')
+        !last.is_empty() && last.len() < 80
             && (last.ends_with('#') || last.ends_with('>'))
-            && last.len() < 80
+            && last.split_whitespace().count() <= 2
+            && !last.contains(':')
     }
 
     async fn read_until_prompt(

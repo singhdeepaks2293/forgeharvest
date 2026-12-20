@@ -1,0 +1,7 @@
+Interface Admin Link Proto Local Remote
+ge-0/0/0 up up
+ge-0/0/0.0 up up inet 10.3.0.1/31
+ge-0/0/1 up down
+lo0 up up
+lo0.0 up up inet 10.255.0.1/32 --> 0/0
+jun-pune-01>

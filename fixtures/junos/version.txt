@@ -1,0 +1,4 @@
+Hostname: jun-pune-01
+Model: mx204
+Junos: 22.4R1.10
+jun-pune-01>

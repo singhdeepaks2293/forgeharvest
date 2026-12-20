@@ -1,0 +1,3 @@
+Local Remote RemoteIf Protocol
+ethernet-1/1 sw-core-01 ethernet-1/49 lldp
+srl-pune-01#

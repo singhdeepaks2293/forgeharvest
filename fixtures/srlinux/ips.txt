@@ -1,0 +1,3 @@
+Interface Address Kind
+ethernet-1/1 10.5.0.1/31 static
+srl-pune-01#

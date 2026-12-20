@@ -1,0 +1,4 @@
+Instance Type Primary RIB Active/holddown/hidden
+master forwarding inet.0 5/0/0
+cust-a vrf cust-a.inet.0 2/0/0
+jun-pune-01>

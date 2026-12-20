@@ -1,0 +1,6 @@
+hostname: pan-pune-01
+serial: 012345678901
+model: PA-3410
+sw-version: 11.1.0
+ip-address: 10.7.0.1
+pan-pune-01>

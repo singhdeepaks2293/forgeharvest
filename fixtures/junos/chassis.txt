@@ -1,0 +1,4 @@
+Hardware inventory:
+Item Version Part number Serial number Description
+Chassis JN1234567890 MX204
+jun-pune-01>

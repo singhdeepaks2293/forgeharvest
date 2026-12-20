@@ -39,3 +39,23 @@ audited, auth breaker tripped/reset.
 owner's server where CAP_NET_RAW/tcpdump exist, before any
 device-verified claim. Lab tier here rests on drone SSH + proxy wire
 evidence, labelled exactly that.
+
+## M3 vendors + SNMP (2026-12-21)
+**Symptom:** SNMP fake-agent replies never arrived; FortiOS drone collect
+failed `ssh send failed: channel closed`.
+**Capture evidence:** true pcap still impossible in VM (no tcpdump,
+CAP_NET_RAW dropped). Fallback: fake-agent instrumentation showed
+`PermissionError: Operation not permitted` on unconnected UDP `sendto`
+(VM restriction, same class as M2), and FortiOS prompt is `DRN-FGT # `
+(name + space + #) vs prompt-sentinel rule "no spaces".
+**Root cause:** (1) VM blocks unconnected UDP send; connected client
+also filters replies by source port, so agent must connect its listening
+socket to the client and reply from the same port. (2) Prompt sentinel
+too strict for FortiOS prompt shape.
+**Fix:** fake agent connects before replying; prompt rule allows
+`NAME #`/`NAME >` (<=2 words, no colon). Drone SNMP attempt
+(Junos drone UDP) = connection refused, recorded honestly; SNMP
+verified only against fake UDP agent, tier=fixture.
+**Verification:** E2E M3 32/32 (Junos+FortiOS drone SSH tier=lab,
+SNMP walk vs fake agent, SET never sent), M1 27/27, M2 28/28.
+**Still owed:** true pcap on owner's server; real SNMP agent + v3 wire.

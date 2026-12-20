@@ -1,0 +1,7 @@
+Cisco Nexus Operating System (NX-OS) Software
+  NXOS: version 10.3(2)
+  Device name: nx-pune-01
+  Processor Board ID FDO1234567
+  Hardware
+    cisco Nexus9000 C93180YC-EX Chassis
+nx-pune-01#

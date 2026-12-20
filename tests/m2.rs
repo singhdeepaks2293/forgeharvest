@@ -142,7 +142,8 @@ fn env_vault_fail_closed_and_write_rejection() {
     }
     // every catalogue command for both adapters lints clean
     lint_catalogue().unwrap();
-    for a in catalogue() {
+    for a in catalogue().into_iter()
+        .filter(|a| ["arista-eos", "cisco-iosxe"].contains(&a.id.as_str())) {
         assert!(a.transports.contains(&"ssh".to_string()));
         for p in PROFILES {
             assert!(!profile_commands(&a.id, p).is_empty(), "{} {p}", a.id);

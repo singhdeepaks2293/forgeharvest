@@ -1,0 +1,504 @@
+{
+  "adapters": [
+    {
+      "adapter": "arista-eos",
+      "os": "EOS",
+      "sections": [
+        {
+          "commands": [
+            "show version"
+          ],
+          "parsers": [
+            "eos_version_v1"
+          ],
+          "section": "inventory"
+        },
+        {
+          "commands": [
+            "show interfaces"
+          ],
+          "parsers": [
+            "eos_interfaces_v2"
+          ],
+          "section": "interfaces"
+        },
+        {
+          "commands": [
+            "show ip interface brief"
+          ],
+          "parsers": [
+            "eos_ips_v1"
+          ],
+          "section": "ips"
+        },
+        {
+          "commands": [
+            "show vlan"
+          ],
+          "parsers": [
+            "eos_vlans_v2"
+          ],
+          "section": "vlans"
+        },
+        {
+          "commands": [
+            "show vrf"
+          ],
+          "parsers": [
+            "eos_vrfs_v2"
+          ],
+          "section": "vrfs"
+        },
+        {
+          "commands": [
+            "show lldp neighbors"
+          ],
+          "parsers": [
+            "eos_neighbours_v2"
+          ],
+          "section": "neighbours"
+        }
+      ],
+      "tier": "lab",
+      "transports": [
+        "fixture",
+        "ssh"
+      ],
+      "unsupported_sections": [],
+      "vendor": "Arista"
+    },
+    {
+      "adapter": "cisco-iosxe",
+      "os": "IOS-XE",
+      "sections": [
+        {
+          "commands": [
+            "show version"
+          ],
+          "parsers": [
+            "iosxe_version_v1"
+          ],
+          "section": "inventory"
+        },
+        {
+          "commands": [
+            "show interfaces"
+          ],
+          "parsers": [
+            "iosxe_interfaces_v2"
+          ],
+          "section": "interfaces"
+        },
+        {
+          "commands": [
+            "show ip interface brief"
+          ],
+          "parsers": [
+            "iosxe_ips_v1"
+          ],
+          "section": "ips"
+        },
+        {
+          "commands": [
+            "show vlan brief"
+          ],
+          "parsers": [
+            "iosxe_vlans_v2"
+          ],
+          "section": "vlans"
+        },
+        {
+          "commands": [
+            "show vrf"
+          ],
+          "parsers": [
+            "iosxe_vrfs_v2"
+          ],
+          "section": "vrfs"
+        },
+        {
+          "commands": [
+            "show lldp neighbors"
+          ],
+          "parsers": [
+            "iosxe_neighbours_v2"
+          ],
+          "section": "neighbours"
+        }
+      ],
+      "tier": "lab",
+      "transports": [
+        "fixture",
+        "ssh"
+      ],
+      "unsupported_sections": [],
+      "vendor": "Cisco"
+    },
+    {
+      "adapter": "cisco-nxos",
+      "os": "NX-OS",
+      "sections": [
+        {
+          "commands": [
+            "show version"
+          ],
+          "parsers": [
+            "nxos_version_v1"
+          ],
+          "section": "inventory"
+        },
+        {
+          "commands": [
+            "show interface brief"
+          ],
+          "parsers": [
+            "nxos_interfaces_v1"
+          ],
+          "section": "interfaces"
+        },
+        {
+          "commands": [
+            "show ip interface brief"
+          ],
+          "parsers": [
+            "nxos_ips_v1"
+          ],
+          "section": "ips"
+        },
+        {
+          "commands": [
+            "show vlan brief"
+          ],
+          "parsers": [
+            "nxos_vlans_v1"
+          ],
+          "section": "vlans"
+        },
+        {
+          "commands": [
+            "show vrf"
+          ],
+          "parsers": [
+            "nxos_vrfs_v1"
+          ],
+          "section": "vrfs"
+        },
+        {
+          "commands": [
+            "show lldp neighbors"
+          ],
+          "parsers": [
+            "nxos_neighbours_v1"
+          ],
+          "section": "neighbours"
+        }
+      ],
+      "tier": "fixture",
+      "transports": [
+        "fixture",
+        "snmp"
+      ],
+      "unsupported_sections": [],
+      "vendor": "Cisco"
+    },
+    {
+      "adapter": "juniper-junos",
+      "os": "Junos",
+      "sections": [
+        {
+          "commands": [
+            "show version",
+            "show chassis hardware"
+          ],
+          "parsers": [
+            "junos_version_v1",
+            "junos_chassis_v1"
+          ],
+          "section": "inventory"
+        },
+        {
+          "commands": [
+            "show interfaces terse"
+          ],
+          "parsers": [
+            "junos_interfaces_v1"
+          ],
+          "section": "interfaces"
+        },
+        {
+          "commands": [
+            "show interfaces terse"
+          ],
+          "parsers": [
+            "junos_ips_v1"
+          ],
+          "section": "ips"
+        },
+        {
+          "commands": [
+            "show vlans"
+          ],
+          "parsers": [
+            "junos_vlans_v1"
+          ],
+          "section": "vlans"
+        },
+        {
+          "commands": [
+            "show route instance"
+          ],
+          "parsers": [
+            "junos_vrfs_v1"
+          ],
+          "section": "vrfs"
+        },
+        {
+          "commands": [
+            "show lldp neighbors"
+          ],
+          "parsers": [
+            "junos_neighbours_v1"
+          ],
+          "section": "neighbours"
+        }
+      ],
+      "tier": "lab",
+      "transports": [
+        "fixture",
+        "ssh",
+        "snmp"
+      ],
+      "unsupported_sections": [],
+      "vendor": "Juniper"
+    },
+    {
+      "adapter": "nokia-sros",
+      "os": "SR OS",
+      "sections": [
+        {
+          "commands": [
+            "show system information"
+          ],
+          "parsers": [
+            "sros_system_v1"
+          ],
+          "section": "inventory"
+        },
+        {
+          "commands": [
+            "show port"
+          ],
+          "parsers": [
+            "sros_port_v1"
+          ],
+          "section": "interfaces"
+        },
+        {
+          "commands": [
+            "show router interface"
+          ],
+          "parsers": [
+            "sros_ips_v1"
+          ],
+          "section": "ips"
+        },
+        {
+          "commands": [
+            "show router route-table"
+          ],
+          "parsers": [
+            "sros_vrfs_v1"
+          ],
+          "section": "vrfs"
+        }
+      ],
+      "tier": "fixture",
+      "transports": [
+        "fixture",
+        "snmp"
+      ],
+      "unsupported_sections": [
+        "vlans",
+        "neighbours"
+      ],
+      "vendor": "Nokia"
+    },
+    {
+      "adapter": "nokia-srlinux",
+      "os": "SR Linux",
+      "sections": [
+        {
+          "commands": [
+            "info from state platform information"
+          ],
+          "parsers": [
+            "srl_platform_v1"
+          ],
+          "section": "inventory"
+        },
+        {
+          "commands": [
+            "info from state interface"
+          ],
+          "parsers": [
+            "srl_interfaces_v1"
+          ],
+          "section": "interfaces"
+        },
+        {
+          "commands": [
+            "info from state network-instance"
+          ],
+          "parsers": [
+            "srl_ips_v1"
+          ],
+          "section": "ips"
+        },
+        {
+          "commands": [
+            "info from state network-instance"
+          ],
+          "parsers": [
+            "srl_vrfs_v1"
+          ],
+          "section": "vrfs"
+        },
+        {
+          "commands": [
+            "info from state system lldp neighbor"
+          ],
+          "parsers": [
+            "srl_neighbours_v1"
+          ],
+          "section": "neighbours"
+        }
+      ],
+      "tier": "fixture",
+      "transports": [
+        "fixture"
+      ],
+      "unsupported_sections": [
+        "vlans"
+      ],
+      "vendor": "Nokia"
+    },
+    {
+      "adapter": "fortinet-fortios",
+      "os": "FortiOS",
+      "sections": [
+        {
+          "commands": [
+            "get system status"
+          ],
+          "parsers": [
+            "fortios_status_v1"
+          ],
+          "section": "inventory"
+        },
+        {
+          "commands": [
+            "get system interface"
+          ],
+          "parsers": [
+            "fortios_interfaces_v1"
+          ],
+          "section": "interfaces"
+        },
+        {
+          "commands": [
+            "get system interface"
+          ],
+          "parsers": [
+            "fortios_ips_v1"
+          ],
+          "section": "ips"
+        }
+      ],
+      "tier": "lab",
+      "transports": [
+        "fixture",
+        "ssh",
+        "snmp"
+      ],
+      "unsupported_sections": [
+        "vlans",
+        "vrfs",
+        "neighbours"
+      ],
+      "vendor": "Fortinet"
+    },
+    {
+      "adapter": "paloalto-panos",
+      "os": "PAN-OS",
+      "sections": [
+        {
+          "commands": [
+            "show system info"
+          ],
+          "parsers": [
+            "panos_info_v1"
+          ],
+          "section": "inventory"
+        },
+        {
+          "commands": [
+            "show interface all"
+          ],
+          "parsers": [
+            "panos_interfaces_v1"
+          ],
+          "section": "interfaces"
+        },
+        {
+          "commands": [
+            "show interface all"
+          ],
+          "parsers": [
+            "panos_ips_v1"
+          ],
+          "section": "ips"
+        },
+        {
+          "commands": [
+            "show virtual-router"
+          ],
+          "parsers": [
+            "panos_vrfs_v1"
+          ],
+          "section": "vrfs"
+        }
+      ],
+      "tier": "fixture",
+      "transports": [
+        "fixture",
+        "snmp",
+        "rest"
+      ],
+      "unsupported_sections": [
+        "vlans",
+        "neighbours"
+      ],
+      "vendor": "Palo Alto"
+    }
+  ],
+  "collector_version": "0.3.0",
+  "matrix_version": "1",
+  "snmp": {
+    "operations": [
+      "get",
+      "getnext",
+      "walk"
+    ],
+    "set": "rejected",
+    "versions": [
+      "2c-lab-only",
+      "3-authPriv-model"
+    ]
+  },
+  "tiers": [
+    "fixture",
+    "lab",
+    "device-unverified",
+    "device-verified"
+  ]
+}

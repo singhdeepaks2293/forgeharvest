@@ -1,0 +1,4 @@
+Interface Admin Oper MTU Mode VLANs VRF Description
+ethernet1/1 up up 1500 routed - default wan
+ethernet1/2 up down 1500 routed - default lan
+pan-pune-01>

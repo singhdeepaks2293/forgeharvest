@@ -1,0 +1,4 @@
+Ethernet Interface Admin Oper MTU Mode VLANs VRF Description
+Eth1/1 up up 9216 trunk 10,20 - uplink password CANARY-SECRET-123
+Eth1/2 up down 1500 access 99 - spare
+nx-pune-01#

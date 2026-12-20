@@ -1,0 +1,4 @@
+Port Admin Oper MTU Mode VLANs VRF Description
+1/1/1 up up 9194 routed - Base uplink
+1/1/2 up down 1500 routed - Base spare
+sros-pune-01#

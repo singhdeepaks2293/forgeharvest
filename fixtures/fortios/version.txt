@@ -1,0 +1,5 @@
+Version: FortiGate-100F v7.4.1,build2463,230830 (GA.F)
+Serial-Number: FGT1234567890
+Hostname: fgt-pune-01
+Current virtual domain: root
+fgt-pune-01 #

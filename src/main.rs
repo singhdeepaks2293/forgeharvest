@@ -45,11 +45,31 @@ fn run(args: &[String]) -> Result<String, String> {
                     .unwrap_or_else(|| "2026-12-20T00:00:00Z".into()),
                 raw_opt_in: args.iter().any(|a| a == "--raw-opt-in"),
             };
-            let export = collect_fixture(
-                &req(args, "--adapter")?,
-                Path::new(&req(args, "--dir")?),
-                &opts,
-            )?;
+            let adapter_id = req(args, "--adapter")?;
+            let dir = req(args, "--dir")?;
+            let parser_override = match arg(args, "--override") {
+                Some(p) => Some(read_json(&p)?),
+                None => None,
+            };
+            if let Some(o) = &parser_override { validate_override(o)?; }
+            let export = if m3::M3_ADAPTERS.contains(&adapter_id.as_str()) {
+                m3::collect_vendor_fixture(&adapter_id, Path::new(&dir), &opts, parser_override)?
+            } else if parser_override.is_some() {
+                // override on M1/M2 adapter: collect then stamp + demote tier
+                let mut e = collect_fixture(&adapter_id, Path::new(&dir), &opts)?;
+                e["manifest"]["parser_override"] = json!({
+                    "name": parser_override.as_ref().unwrap()["name"],
+                    "version": parser_override.as_ref().unwrap()["version"],
+                    "author": parser_override.as_ref().unwrap()["author"],
+                    "reason": parser_override.as_ref().unwrap()["reason"],
+                    "tier_demoted": false, "tier_before": "fixture"});
+                e["manifest"]["canonical_hash"] = json!("");
+                let h = export_hash(&e);
+                e["manifest"]["canonical_hash"] = json!(h);
+                e
+            } else {
+                collect_fixture(&adapter_id, Path::new(&dir), &opts)?
+            };
             validate_export(&export, "api")?;
             if let Some(state) = arg(args, "--state-dir") {
                 finalize_run(Path::new(&state), &export)?;
@@ -57,7 +77,7 @@ fn run(args: &[String]) -> Result<String, String> {
             let out = format!("{}\n", canonical(&export));
             if let Some(path) = arg(args, "--out") {
                 std::fs::write(&path, &out).map_err(|e| e.to_string())?;
-                Ok(format!("wrote {path} tier=fixture hash={}\n", export["manifest"]["canonical_hash"].as_str().unwrap_or("")))
+                Ok(format!("wrote {path} tier={} hash={}\n", export["manifest"]["tier"].as_str().unwrap_or("fixture"), export["manifest"]["canonical_hash"].as_str().unwrap_or("")))
             } else {
                 Ok(out)
             }
@@ -74,6 +94,21 @@ fn run(args: &[String]) -> Result<String, String> {
             Ok(format!("valid schema={SCHEMA} tier={}\n", v["manifest"]["tier"].as_str().unwrap_or("")))
         }
         Some("collect-ssh") => collect_ssh(args),
+        Some("capabilities") => Ok(format!("{}\n", canonical(&m3::capability_matrix()))),
+        Some("collect-structured") => {
+            let opts = CollectOpts {
+                run_id: arg(args, "--run-id").unwrap_or_else(|| "run-eapi-1".into()),
+                collected_at: arg(args, "--collected-at").unwrap_or_else(|| "2026-12-20T00:00:00Z".into()),
+                raw_opt_in: false,
+            };
+            let export = m3::collect_eapi_fixture(Path::new(&req(args, "--dir")?), &opts)?;
+            validate_export(&export, "api")?;
+            if let Some(path) = arg(args, "--out") {
+                std::fs::write(&path, format!("{}\n", canonical(&export))).map_err(|e| e.to_string())?;
+                Ok(format!("wrote {path} tier=fixture transport=rest\n"))
+            } else { Ok(format!("{}\n", canonical(&export))) }
+        }
+        Some("collect-snmp") => collect_snmp_cli(args),
         Some("repin") => {
             let state = req(args, "--state-dir")?;
             m2::repin(Path::new(&state), &req(args, "--endpoint")?,
@@ -451,12 +486,12 @@ fn collect_ssh(args: &[String]) -> Result<String, String> {
             let jport = arg(args, "--jump-port").unwrap_or_else(|| "22".into());
             m2::check_pin(&state, &format!("{jh}:{jport}"), jfp)?;
         }
-        // session-init from catalogue (terminal length 0), linted in exec()
-        for init in ["terminal length 0"] {
-            let _ = session.exec_shell(init, timeout).await;
-        }
-        // identify first: show version
-        let version_out = session.exec_shell("show version", timeout).await?;
+        // identify first: inventory command differs per flavour; try show
+        // version, fall back to FortiOS get system status (both catalogue)
+        let version_out = match session.exec_shell("show version", timeout).await {
+            Ok(v) if !v.contains("syntax error") && !v.contains("Command fail") => v,
+            _ => session.exec_shell("get system status", timeout).await?,
+        };
         let identified = m2::identify(&version_out)?;
         let adapter_id = if adapter_req == "auto" {
             identified.to_string()
@@ -469,6 +504,11 @@ fn collect_ssh(args: &[String]) -> Result<String, String> {
             return Err(format!(
                 "identify mismatch: requested {adapter_req}, device is {identified}: quarantine"));
         };
+        if let Ok(spec) = adapter(&adapter_id) {
+            for init in &spec.session_init {
+                let _ = session.exec_shell(init, timeout).await;
+            }
+        }
         let mut outputs: std::collections::BTreeMap<String, Result<String, String>> =
             Default::default();
         outputs.insert("inventory".into(), Ok(version_out));
@@ -476,7 +516,9 @@ fn collect_ssh(args: &[String]) -> Result<String, String> {
             if profile == "inventory" {
                 for cmd in m2::profile_commands(&adapter_id, "inventory") {
                     if cmd == "show version" { continue; }
-                    let key = if cmd == "show hostname" { "hostname" } else { "inventory_hw" };
+                    let key = if cmd == "show hostname" { "hostname" }
+                        else if cmd == "show chassis hardware" { "inventory_extra" }
+                        else { "inventory_hw" };
                     outputs.insert(key.into(), session.exec_shell(cmd, timeout).await);
                 }
                 continue;
@@ -512,7 +554,17 @@ fn collect_ssh(args: &[String]) -> Result<String, String> {
         jump,
         raw_opt_in: args.iter().any(|a| a == "--raw-opt-in"),
     };
-    let export = m2::collect_from_outputs(&adapter_id, &outputs, &opts)?;
+    let export = if m3::M3_ADAPTERS.contains(&adapter_id.as_str()) {
+        m3::build_export(&adapter_id, &outputs, &m3::M3Opts {
+            run_id: opts.run_id.clone(), collected_at: opts.collected_at.clone(),
+            tier: "lab".into(), transport: "ssh".into(),
+            fingerprint: opts.fingerprint.clone(),
+            identity_trust: opts.identity_trust.clone(),
+            provisional: opts.provisional, cred_ref: opts.cred_ref.clone(),
+            mgmt_ip: opts.mgmt_ip.clone(), parser_override: None })?
+    } else {
+        m2::collect_from_outputs(&adapter_id, &outputs, &opts)?
+    };
     validate_export(&export, "api")?;
     finalize_run(&state, &export)?;
     let _ = audit_append(&state, "collector", "collect-ssh",
@@ -524,5 +576,54 @@ fn collect_ssh(args: &[String]) -> Result<String, String> {
             export["manifest"]["canonical_hash"].as_str().unwrap_or("")))
     } else {
         Ok(out)
+    }
+}
+
+fn collect_snmp_cli(args: &[String]) -> Result<String, String> {
+    if args.iter().any(|a| a == "--set") {
+        return snmp::snmp_set_rejected().map(|_| String::new());
+    }
+    let version = arg(args, "--snmp-version").unwrap_or_else(|| "2c".into());
+    if version == "3" {
+        let model = snmp::V3Model {
+            user: req(args, "--v3-user")?,
+            auth_proto: arg(args, "--v3-auth").unwrap_or_else(|| "SHA-256".into()),
+            priv_proto: arg(args, "--v3-priv").unwrap_or_else(|| "AES-128".into()),
+            auth_ref: req(args, "--v3-auth-ref")?,
+            priv_ref: req(args, "--v3-priv-ref")?,
+        };
+        model.validate()?;
+        return Err("snmpv3 authPriv model validated; wire USM crypto not implemented in M3 (no silent v2c downgrade)".into());
+    }
+    if version != "2c" {
+        return Err(format!("unsupported snmp version {version}"));
+    }
+    eprintln!("warning: snmpv2c community is plaintext (lab-only); captures leak it");
+    let host = req(args, "--host")?;
+    let port: u16 = arg(args, "--port").unwrap_or_else(|| "161".into())
+        .parse().map_err(|_| "bad --port".to_string())?;
+    let cred_ref = req(args, "--cred-ref")?;
+    let lease = m2::env_lease(&cred_ref, now_unix(), 300)?;
+    let opts = m3::M3Opts {
+        run_id: arg(args, "--run-id").unwrap_or_else(|| format!("run-snmp-{}", now_unix())),
+        collected_at: arg(args, "--collected-at").unwrap_or_else(utc_now),
+        tier: arg(args, "--tier").unwrap_or_else(|| "fixture".into()),
+        transport: "snmp".into(), fingerprint: String::new(),
+        identity_trust: "unverified-tofu".into(), provisional: true,
+        cred_ref, mgmt_ip: host.clone(), parser_override: None,
+    };
+    if !["fixture", "lab"].contains(&opts.tier.as_str()) {
+        return Err("snmp tier must be fixture (fake harness) or lab (real agent)".into());
+    }
+    let export = snmp::collect_snmp(&host, port, lease.secret().to_string(), &opts)?;
+    validate_export(&export, "api")?;
+    if let Some(state) = arg(args, "--state-dir") {
+        finalize_run(Path::new(&state), &export)?;
+    }
+    if let Some(path) = arg(args, "--out") {
+        std::fs::write(&path, format!("{}\n", canonical(&export))).map_err(|e| e.to_string())?;
+        Ok(format!("wrote {path} tier={} transport=snmp warning=v2c-plaintext-lab-only\n", opts.tier))
+    } else {
+        Ok(format!("{}\n", canonical(&export)))
     }
 }

@@ -1,0 +1,5 @@
+Hostname: srl-pune-01
+Serial: SRL1234567
+Model: 7220 IXR-D3
+Version: 23.10.1
+srl-pune-01#

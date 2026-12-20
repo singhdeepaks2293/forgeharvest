@@ -1,0 +1,3 @@
+Local Remote RemoteIf Protocol
+Eth1/1 sw-core-01 Eth1/49 lldp
+nx-pune-01#

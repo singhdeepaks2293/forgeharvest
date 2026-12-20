@@ -1,14 +1,31 @@
-# ForgeHarvest (working name) — M2 SSH lab
+# ForgeHarvest (working name) — M3 more vendors + SNMP
 
-Separate read-only network collector. **M1 = schema + fixture adapters +
-Populator contract + authenticated API. M2 = SSH lab collect (EOS +
-IOS-XE drones) + identity/credential hardening.**
+Separate read-only network collector. **M1 = schema + fixture +
+Populator contract + authenticated API. M2 = SSH lab EOS/IOS-XE.
+M3 = NX-OS/Junos/SR OS/SR Linux/FortiOS/PAN-OS adapters + SNMP +
+eAPI structured + parser overrides.**
 Plan v2.1 agreed 3/3 (Muse + Qwen4-Max + ChatGPT), 2026-12-20.
 Owner: Deepak Singh. Contributor: Muse.
 
 ## Verified (lab, this machine)
-- `cargo test --offline` **22/22** (M1 13 + M2 9);
-  `python3 scripts/e2e_m1.py` **27/27**; `python3 scripts/e2e_m2.py` **28/28**.
+- `cargo test --offline` **33/33** (M1 13 + M2 9 + M3 11);
+  E2E M1 **27/27**, M2 **28/28**, M3 **32/32**.
+- **M3 tiers per vendor:** Junos + FortiOS **lab** (live drone SSH
+  collect, identify auto, sections observed; Junos neighbours
+  `unsupported` on drone, FortiOS vlans/vrfs/neighbours unsupported);
+  NX-OS, SR OS, SR Linux, PAN-OS **fixture** parsers/catalogues;
+  EOS/IOS-XE lab (M2). Populator `plan` contract passes per vendor
+  fixture. Capability matrix: `docs/capability-matrix.json`
+  (`forgeharvest capabilities`).
+- **SNMP:** v2c GET/GETNEXT/WALK inventory/interfaces/IPs verified
+  vs fake UDP agent (tier=fixture, plaintext warning stamped,
+  serial unknown = quarantine); SET rejected, never sent;
+  v3 authPriv model validated (SHA-256/AES-128, refs only), wire
+  USM not implemented, no silent v2c downgrade. Drone SNMP attempt
+  refused — no real-agent claim.
+- eAPI JSON structured fixture (`collect-structured`); parser
+  overrides parse-only/versioned, lab tier demoted to fixture when
+  an override is used.
 - **Live SSH collect from local NetworkSandbox drones** (EOS 12222,
   IOS-XE 12223 in E2E): identify auto (provisional), session-init
   `terminal length 0`, static catalogue only
@@ -44,14 +61,17 @@ Owner: Deepak Singh. Contributor: Muse.
   successful jump collect is **unverified**.
 - Vault is env-ref only (no LightVault/molecule lease API yet);
   device account scope stamped unknown/broader-possible.
-- No SNMP/API/NETCONF (M3), no GUI (M4), config-backup absent v1 (D7),
+- No NETCONF/gNMI, no GUI (M4), config-backup absent v1 (D7),
   custom commands banned v1 (D4), raw parsed-only default (D1).
 
 ## Replicate (simple steps)
 ```bash
 export PATH=$HOME/.cargo/bin:$PATH
 cargo test --offline
-python3 scripts/e2e_m2.py   # starts drones itself, collects, cleans up
+python3 scripts/e2e_m3.py   # vendor fixtures, Junos/Forti drones, fake SNMP
+python3 scripts/e2e_m2.py   # EOS/IOS-XE drones
+./target/debug/forgeharvest collect-fixture --adapter cisco-nxos --dir fixtures/nxos
+./target/debug/forgeharvest capabilities
 # Manual: start drones (see ../NetworkSandbox/drones-virtual-switches/README.md),
 # set the lab password env var from that README (never commit it), then:
 export FORGEHARVEST_LAB_PW='<drone lab password>'
@@ -66,6 +86,7 @@ cd ../forgesot-populator && cargo run --offline -- plan \
 ```
 
 ## Gaps / next gates
-M3 more vendors + SNMP, successful jump verification, true pcap on
-owner's server, real-device access — each needs owner say-so.
+M4 GUI/API ops, SNMPv3 wire + real agent, successful jump
+verification, true pcap on owner's server, real-device access —
+each needs owner say-so.
 Working name; re-check before relying on it as final.

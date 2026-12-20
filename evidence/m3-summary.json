@@ -1,0 +1,6 @@
+{
+  "passed": 32,
+  "failed": 0,
+  "snmp_fake_requests": 20,
+  "tier_note": "junos/fortios lab via drone SSH; nxos/sros/srlinux/panos fixture; snmp fixture fake-agent"
+}
