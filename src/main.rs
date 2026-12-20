@@ -122,7 +122,58 @@ fn run(args: &[String]) -> Result<String, String> {
             Ok("breaker reset (audited)\n".into())
         }
         Some("serve") => serve(args),
-        _ => Err("usage: forgeharvest catalogue|semantics|collect-ssh --host H --port P --adapter auto|ID --username U --cred-ref env:VAR --state-dir S [--run-id R --out F --profiles a,b --jump-host H --jump-port P --jump-username U --jump-cred-ref env:VAR --expected-fingerprint SHA256:...]|repin --state-dir S --endpoint H:P --fingerprint F --actor A --reason R|breaker-reset --state-dir S --cred-ref C --endpoint H:P --actor A|collect-fixture --adapter ID --dir D [--run-id R --out F --state-dir S --raw-opt-in]|export --state-dir S --run-id R|validate --file F [--source api|file]|serve --bind 127.0.0.1:PORT --users F --state-dir S [--no-ui]".into()),
+        Some("bench") => {
+            let state = PathBuf::from(req(args, "--state-dir")?);
+            let o = m5::BenchOpts {
+                devices: arg(args, "--devices").and_then(|v| v.parse().ok()).unwrap_or(500),
+                cycles: arg(args, "--cycles").and_then(|v| v.parse().ok()).unwrap_or(1),
+                concurrency: arg(args, "--concurrency").and_then(|v| v.parse().ok()).unwrap_or(16),
+                fake_ssh_ms: arg(args, "--fake-ssh-ms").and_then(|v| v.parse().ok()).unwrap_or(5),
+                fail_every: arg(args, "--fail-every").and_then(|v| v.parse().ok()).unwrap_or(0),
+                sites: arg(args, "--sites").and_then(|v| v.parse().ok()).unwrap_or(10),
+                adapter: arg(args, "--adapter").unwrap_or_else(|| "arista-eos".into()),
+                dir: PathBuf::from(arg(args, "--dir").unwrap_or_else(|| "fixtures/eos".into())),
+                run_prefix: arg(args, "--run-prefix").unwrap_or_else(|| "bench".into()),
+            };
+            let report = m5::bench(&state, &o, &utc_now())?;
+            if let Some(path) = arg(args, "--out") {
+                std::fs::write(&path, format!("{}\n", canonical(&report)))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(format!("{}\n", canonical(&report)))
+        }
+        Some("prune") => {
+            let state = PathBuf::from(req(args, "--state-dir")?);
+            let c = m4::open_db(&state)?;
+            let days = arg(args, "--retention-days").and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| m5::limits(&c).retention_days);
+            let dry = args.iter().any(|a| a == "--dry-run");
+            Ok(format!("{}\n", canonical(&m5::prune(&c, days, now_unix(), dry)?)))
+        }
+        Some("backup") => {
+            let state = PathBuf::from(req(args, "--state-dir")?);
+            let out = PathBuf::from(req(args, "--out")?);
+            Ok(format!("{}\n", canonical(&m5::backup(&state, &out, now_unix())?)))
+        }
+        Some("restore") => {
+            let state = PathBuf::from(req(args, "--state-dir")?);
+            let src = PathBuf::from(req(args, "--in")?);
+            let force = args.iter().any(|a| a == "--force");
+            Ok(format!("{}\n", canonical(&m5::restore(&state, &src, force, now_unix())?)))
+        }
+        Some("recover") => {
+            let state = PathBuf::from(req(args, "--state-dir")?);
+            Ok(format!("{}\n", canonical(&m5::recover(&state, &utc_now())?)))
+        }
+        Some("metrics") => {
+            let state = PathBuf::from(req(args, "--state-dir")?);
+            if args.iter().any(|a| a == "--prometheus") {
+                Ok(m5::metrics_prometheus(&state, now_unix()))
+            } else {
+                Ok(format!("{}\n", canonical(&m5::metrics(&state, now_unix()))))
+            }
+        }
+        _ => Err("usage: forgeharvest catalogue|semantics|collect-ssh --host H --port P --adapter auto|ID --username U --cred-ref env:VAR --state-dir S [--run-id R --out F --profiles a,b --jump-host H --jump-port P --jump-username U --jump-cred-ref env:VAR --expected-fingerprint SHA256:...]|repin --state-dir S --endpoint H:P --fingerprint F --actor A --reason R|breaker-reset --state-dir S --cred-ref C --endpoint H:P --actor A|collect-fixture --adapter ID --dir D [--run-id R --out F --state-dir S --raw-opt-in]|export --state-dir S --run-id R|validate --file F [--source api|file]|bench --state-dir S [--devices 500 --cycles 1 --concurrency 16 --fake-ssh-ms 5 --fail-every 0 --sites 10 --out F]|prune --state-dir S [--dry-run --retention-days N]|backup --state-dir S --out F|restore --state-dir S --in F [--force]|recover --state-dir S|metrics --state-dir S [--prometheus]|serve --bind 127.0.0.1:PORT --users F --state-dir S [--no-ui]".into()),
     }
 }
 
@@ -161,16 +212,48 @@ fn execute_collect(state: &Path, body: &Value, actor: &str, kind: &str) -> Resul
         if d["status"] == "quarantined" || d["status"] == "rejected" {
             return Err((409, format!("device {device_id} is {}: confirm/repin first", d["status"])));
         }
-        // per-device single-flight
+        // per-device single-flight (excluding own pre-claimed worker job)
+        let own_job = body["job_id"].as_str().unwrap_or("");
         let running = m4::list_jobs(&c).unwrap_or_default().into_iter()
-            .any(|j| j["device_id"] == device_id.as_str() && j["status"] == "running");
+            .any(|j| j["device_id"] == device_id.as_str() && j["status"] == "running"
+                 && j["id"].as_str() != Some(own_job));
         if running { return Err((409, format!("collect already running for {device_id} (single-flight)"))); }
     }
     let run_id = body["run_id"].as_str().map(|s| s.to_string())
         .unwrap_or_else(|| format!("run-{}", now_unix()));
     let job_id = body["job_id"].as_str().map(|s| s.to_string())
         .unwrap_or_else(|| format!("job-{run_id}"));
-    m4::create_job(&c, &job_id, &device_id, kind, &utc_now()).map_err(|e| (500, e))?;
+    // M5: queue backpressure + circuit breaker + bounded concurrency
+    let limits = m5::limits(&c);
+    let site = device.as_ref().and_then(|d| d["site"].as_str()).unwrap_or("default").to_string();
+    let cred_ref = device.as_ref().and_then(|d| d["cred_ref"].as_str()).unwrap_or("").to_string();
+    let breaker_key = m5::breaker_key(&site, &cred_ref);
+    let preclaimed = m4::get_job(&c, &job_id).ok().flatten()
+        .map(|j| j["status"] == "running").unwrap_or(false);
+    if !preclaimed {
+        if let Err(retry) = m5::check_queue(&c, &limits, &device_id) {
+            return Err((429, canonical(&json!({"error": "queue full (backpressure)",
+                "queue_capacity": limits.queue_capacity, "retry_after_secs": retry}))));
+        }
+    }
+    if let Err(retry) = m5::breaker_check(&c, &breaker_key, now_unix()) {
+        if preclaimed { let _ = m4::update_job(&c, &job_id, "queued", "", "breaker open", &utc_now()); }
+        return Err((429, canonical(&json!({"error": "circuit breaker open",
+            "breaker_key": breaker_key, "retry_after_secs": retry}))));
+    }
+    let permit_key = if device_id.is_empty() { run_id.clone() } else { device_id.clone() };
+    let _permit = match m5::try_acquire(&limits, &permit_key, &site, &cred_ref) {
+        Ok(p) => p,
+        Err(scope) => {
+            if preclaimed { let _ = m4::update_job(&c, &job_id, "queued", "", "admission full", &utc_now()); }
+            return Err((429, canonical(&json!({"error": "concurrency limit (backpressure)",
+                "scope": scope, "retry_after_secs": 1 + m5::jitter_secs(&permit_key, 5)}))));
+        }
+    };
+    if !preclaimed {
+        m4::create_job_body(&c, &job_id, &device_id, kind, body, &utc_now())
+            .map_err(|e| (500, e))?;
+    }
     m4::update_job(&c, &job_id, "running", &run_id, "", &utc_now()).map_err(|e| (500, e))?;
     let result: Result<Value, String> = (|| {
         let transport = device.as_ref().map(|d| d["transport"].as_str().unwrap_or("fixture").to_string())
@@ -228,6 +311,7 @@ fn execute_collect(state: &Path, body: &Value, actor: &str, kind: &str) -> Resul
     })();
     match result {
         Ok(export) => {
+            let _ = m5::breaker_record(&c, &limits, &breaker_key, true, now_unix());
             m4::record_run(&c, &device_id, &export, &utc_now()).map_err(|e| (500, e))?;
             m4::update_job(&c, &job_id, "done", &run_id,
                 &format!("tier={}", export["manifest"]["tier"].as_str().unwrap_or("")), &utc_now())
@@ -239,6 +323,9 @@ fn execute_collect(state: &Path, body: &Value, actor: &str, kind: &str) -> Resul
                       "canonical_hash": export["manifest"]["canonical_hash"], "export": export}))
         }
         Err(e) => {
+            let opened = m5::breaker_record(&c, &limits, &breaker_key, false, now_unix())
+                .unwrap_or(false);
+            if opened { audit(state, actor, "breaker-open", &breaker_key); }
             let _ = m4::update_job(&c, &job_id, "failed", &run_id, &e, &utc_now());
             audit(state, actor, "collect-failed", &format!("{kind} device={device_id} run={run_id}: {e}"));
             Err((400, e))
@@ -256,6 +343,11 @@ fn scheduler_tick(state: &Path, actor: &str) -> Value {
                     "run_id": format!("run-sched-{}-{}", s["id"].as_str().unwrap_or(""), now_unix())});
                 let r = execute_collect(state, &body, actor, "scheduled");
                 let _ = m4::mark_schedule_ran(&c, s["id"].as_str().unwrap_or(""), now_unix());
+                // M5 jitter: spread next runs so fleet does not stampede
+                let jit = m5::jitter_secs(&format!("{}-{}", s["id"].as_str().unwrap_or(""),
+                    now_unix() / 86400), m5::limits(&c).jitter_secs);
+                let _ = c.execute("UPDATE schedules SET next_run_unix=next_run_unix+?2 WHERE id=?1",
+                    rusqlite::params![s["id"].as_str().unwrap_or(""), jit]);
                 ran.push(json!({"schedule": s["id"], "ok": r.is_ok(),
                     "run_id": r.as_ref().map(|v| v["run_id"].clone()).unwrap_or(Value::Null),
                     "error": r.err().map(|(_, e)| e)}));
@@ -272,6 +364,46 @@ fn serve(args: &[String]) -> Result<String, String> {
     let ui = !args.iter().any(|a| a == "--no-ui");
     std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     if let Ok(c) = m4::open_db(&state) { m4::import_legacy_runs(&c, &state, &utc_now()); }
+    // M5 crash recovery before accepting work
+    match m5::recover(&state, &utc_now()) {
+        Ok(v) if !v["interrupted_jobs"].as_array().map(|a| a.is_empty()).unwrap_or(true) =>
+            eprintln!("forgeharvest recover: {}", canonical(&v)),
+        _ => {}
+    }
+    // M5 worker pool for async queued jobs (bounded; admission inside execute)
+    {
+        let workers = m4::open_db(&state).map(|c| m5::limits(&c).workers).unwrap_or(4);
+        for _ in 0..workers {
+            let st = state.clone();
+            std::thread::spawn(move || loop {
+                let claimed = m4::open_db(&st).ok()
+                    .and_then(|c| m4::claim_next_job(&c, &utc_now()).ok().flatten());
+                match claimed {
+                    Some(v) => {
+                        let mut body = v["body"].clone();
+                        body["job_id"] = v["job"]["id"].clone();
+                        if body["run_id"].as_str().unwrap_or("").is_empty() {
+                            body["run_id"] = json!(format!("run-{}-{}",
+                                v["job"]["id"].as_str().unwrap_or("job"), now_unix()));
+                        }
+                        match execute_collect(&st, &body, "worker", "queued") {
+                            Err((429, _)) | Err((409, _)) => {
+                                // backpressure/single-flight: requeue, retry later
+                                if let Ok(c) = m4::open_db(&st) {
+                                    let _ = c.execute(
+                                        "UPDATE jobs SET status='queued' WHERE id=?1 AND status='running'",
+                                        rusqlite::params![v["job"]["id"].as_str().unwrap_or("")]);
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(200));
+                            }
+                            _ => {}
+                        }
+                    }
+                    None => std::thread::sleep(std::time::Duration::from_millis(200)),
+                }
+            });
+        }
+    }
     // scheduler thread: due schedules -> collect queue execution
     {
         let st = state.clone();
@@ -284,7 +416,10 @@ fn serve(args: &[String]) -> Result<String, String> {
     eprintln!("forgeharvest serve {bind} ui={} auth=on rbac=on sqlite={}",
         if ui { "on" } else { "off" }, m4::db_path(&state).display());
     for stream in listener.incoming() {
-        let mut stream = match stream { Ok(s) => s, Err(_) => continue };
+        let stream = match stream { Ok(s) => s, Err(_) => continue };
+        let (users_path, state) = (users_path.clone(), state.clone());
+        std::thread::spawn(move || {
+        let mut stream = stream;
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
         let mut buf: Vec<u8> = Vec::new();
         let mut chunk = [0u8; 8192];
@@ -313,15 +448,21 @@ fn serve(args: &[String]) -> Result<String, String> {
         let r = handle(&text, &users_path, &state, ui);
         let reason = match r.status {
             200 => "OK", 201 => "Created", 400 => "Bad Request", 401 => "Unauthorized",
-            403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", _ => "Error",
+            403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", 429 => "Too Many Requests", _ => "Error",
         };
         let (ctype, body) = match &r.text {
             Some((ct, b)) => (ct.clone(), b.clone()),
             None => ("application/json".into(), canonical(&r.body)),
         };
-        let _ = write!(stream,
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n{}",
-            r.status, reason, ctype, body.len(), body);
+        let retry = if r.status == 429 {
+            r.body["retry_after_secs"].as_i64()
+                .map(|n| format!("Retry-After: {n}\r\n")).unwrap_or_default()
+        } else { String::new() };
+        let response = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n{}\r\n{}",
+            r.status, reason, ctype, body.len(), retry, body);
+        let _ = stream.write_all(response.as_bytes());
+        });
     }
     Ok(String::new())
 }
@@ -418,13 +559,24 @@ fn handle(text: &str, users_path: &Path, state: &Path, ui: bool) -> Resp {
         resp(403, json!({"error": "forbidden", "role": user.role, "action": action}))
     };
     let need = |action: &str| role_allowed(&user.role, action);
-    let err = |status: u16, e: String| resp(status, json!({"error": e}));
+    let err = |status: u16, e: String| {
+        if e.starts_with('{') {
+            if let Ok(v) = serde_json::from_str::<Value>(&e) { return resp(status, v); }
+        }
+        resp(status, json!({"error": e}))
+    };
     let m = method.as_str();
 
     // --- health / openapi / dashboard ---
     if m == "GET" && route == "/api/v1/health" {
-        return resp(200, json!({"status":"ok","version":VERSION,"ui":ui,
-            "user":user.name,"role":user.role,"storage":"sqlite"}));
+        let m = m5::metrics(state, now_unix());
+        let degraded = m["breakers_open"].as_u64().unwrap_or(0) > 0;
+        return resp(200, json!({"status": if degraded {"degraded"} else {"ok"},
+            "version":VERSION,"ui":ui,"user":user.name,"role":user.role,
+            "storage":"sqlite","queue_depth":m["queue_depth"],
+            "breakers_open":m["breakers_open"],"db_bytes":m["db_bytes"],
+            "consumer_lag_oldest_unacked_secs":m["consumer_lag_oldest_unacked_secs"],
+            "ha":"none (single binary)"}));
     }
     if m == "GET" && route == "/api/openapi.json" {
         if !need("any") { return deny("openapi"); }
@@ -447,6 +599,48 @@ fn handle(text: &str, users_path: &Path, state: &Path, ui: bool) -> Resp {
                 .iter().filter(|d| d["status"] == "queued").count(),
             "runs_by_tier": tiers.iter().map(|(t, n)| json!({"tier": t, "count": n})).collect::<Vec<_>>(),
             "governance": governance(state)}));
+    }
+    if m == "GET" && route == "/api/v1/metrics" {
+        if !need("read") { return deny("metrics"); }
+        if qparam("format").as_deref() == Some("prometheus") {
+            return Resp { status: 200, body: json!({}),
+                text: Some(("text/plain; version=0.0.4".into(),
+                            m5::metrics_prometheus(state, now_unix()))) };
+        }
+        return resp(200, m5::metrics(state, now_unix()));
+    }
+    if m == "GET" && route == "/api/v1/limits" {
+        if !need("read") { return deny("limits"); }
+        return resp(200, json!({"limits": m5::limits_json(&m5::limits(&c)),
+            "inflight": m5::inflight(), "queue_depth": m5::queue_depth(&c)}));
+    }
+    if m == "POST" && route == "/api/v1/retention/prune" {
+        if !need("admin") { return deny("prune"); }
+        let days = body_json["retention_days"].as_i64()
+            .unwrap_or_else(|| m5::limits(&c).retention_days);
+        let dry = body_json["dry_run"].as_bool().unwrap_or(true);
+        return match m5::prune(&c, days, now_unix(), dry) {
+            Ok(v) => { audit(state, &user.name, "retention-prune",
+                &format!("days={days} dry_run={dry}")); resp(200, v) }
+            Err(e) => err(500, e),
+        };
+    }
+    if m == "POST" && route == "/api/v1/backup" {
+        if !need("admin") { return deny("backup"); }
+        let out = state.join("backups")
+            .join(format!("forgeharvest-{}.db", now_unix()));
+        return match m5::backup(state, &out, now_unix()) {
+            Ok(v) => { audit(state, &user.name, "backup", out.to_string_lossy().as_ref());
+                        resp(201, v) }
+            Err(e) => err(400, e),
+        };
+    }
+    if m == "POST" && route == "/api/v1/recover" {
+        if !need("admin") { return deny("recover"); }
+        return match m5::recover(state, &utc_now()) {
+            Ok(v) => { audit(state, &user.name, "recover", ""); resp(200, v) }
+            Err(e) => err(500, e),
+        };
     }
     if m == "GET" && route == "/api/v1/governance" {
         if !need("read") { return deny("governance"); }
@@ -683,7 +877,27 @@ fn handle(text: &str, users_path: &Path, state: &Path, ui: bool) -> Resp {
         }
         if m == "POST" {
             if !need("collect") { return deny("job-create"); }
-            // enqueue = execute now (single binary, visible queue); status recorded
+            if body_json["async"].as_bool().unwrap_or(false) {
+                // M5 async enqueue: worker pool executes, bounded by admission;
+                // queue full -> 429 backpressure with Retry-After
+                let limits = m5::limits(&c);
+                let device_id = body_json["device_id"].as_str().unwrap_or("").to_string();
+                if let Err(retry) = m5::check_queue(&c, &limits, &device_id) {
+                    return resp(429, json!({"error": "queue full (backpressure)",
+                        "queue_capacity": limits.queue_capacity,
+                        "retry_after_secs": retry}));
+                }
+                let job_id = body_json["job_id"].as_str().map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("job-{}-{}", now_unix(),
+                        m5::jitter_secs(&device_id, 100000)));
+                return match m4::create_job_body(&c, &job_id, &device_id, "queued",
+                                                &body_json, &utc_now()) {
+                    Ok(j) => { audit(state, &user.name, "job-enqueue", &job_id);
+                               resp(202, json!({"job": j, "status": "queued"})) }
+                    Err(e) => err(500, e),
+                };
+            }
+            // sync enqueue = execute now (M4 contract); status recorded
             return match execute_collect(state, &body_json, &user.name, "queued") {
                 Ok(v) => resp(201, v), Err((s, e)) => err(s, e),
             };
@@ -715,7 +929,7 @@ fn handle(text: &str, users_path: &Path, state: &Path, ui: bool) -> Resp {
             if !need("collect") { return deny("job-retry"); }
             let job = m4::get_job(&c, id).ok().flatten();
             return match job {
-                Some(j) if j["status"] == "failed" => {
+                Some(j) if j["status"] == "failed" || j["status"] == "interrupted" => {
                     let detail = j["detail"].as_str().unwrap_or("").to_lowercase();
                     if detail.contains("authentication") || detail.contains("identify")
                         || detail.contains("fingerprint") || detail.contains("quarantine") {
@@ -727,7 +941,7 @@ fn handle(text: &str, users_path: &Path, state: &Path, ui: bool) -> Resp {
                         Ok(v) => resp(200, v), Err((s, e)) => err(s, e),
                     }
                 }
-                Some(j) => err(409, format!("job {id} is {}, only failed can retry", j["status"])),
+                Some(j) => err(409, format!("job {id} is {}, only failed/interrupted can retry", j["status"])),
                 None => err(404, format!("no such job {id}")),
             };
         }

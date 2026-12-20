@@ -9,10 +9,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const SCHEMA: &str = "observed/1";
-pub const VERSION: &str = "0.4.0";
+pub const VERSION: &str = "0.5.0";
 pub mod m2;
 pub mod m3;
 pub mod m4;
+pub mod m5;
 pub mod snmp;
 pub mod ssh;
 pub const MAX_OUTPUT_BYTES: usize = 1_000_000;

@@ -50,11 +50,12 @@ async function go(s){cur=s;nav();show('<div class="card">loading…</div>');
   try{await VIEWS[s]()}catch(e){show(`<div class="card"><p class="err">${esc(e.message)}</p>
     <p class="mut">403 = your role cannot do this (server-side RBAC). 401 = sign in again.</p></div>`)}}
 const VIEWS={
-async Dashboard(){const d=await api("GET","/api/v1/dashboard");
+async Dashboard(){const d=await api("GET","/api/v1/dashboard");const mt=await api("GET","/api/v1/metrics").catch(()=>({}));
   show(`<div class="grid">${[["Devices",d.devices],["Runs",d.runs],["Jobs queued",d.jobs_queued],
     ["Quarantined",d.quarantined],["Schedules",d.schedules],["Deliveries queued",d.deliveries_queued]]
     .map(([k,v])=>`<div class="card"><div class="num">${esc(v)}</div><div class="mut">${esc(k)}</div></div>`).join("")}</div>
    <div class="card"><h3>Runs by tier (never upgraded)</h3>${table(d.runs_by_tier,["tier","count"])}</div>
+   <div class="card"><h3>Scale (M5): queue / lag / breakers / limits</h3><pre>${esc(JSON.stringify({queue_depth:mt.queue_depth,consumer_lag_secs:mt.consumer_lag_oldest_unacked_secs,breakers_open:mt.breakers_open,db_bytes:mt.db_bytes,limits:mt.limits,ha:mt.ha},null,2))}</pre></div>
    <div class="card"><h3>Governance</h3><pre>${esc(JSON.stringify(d.governance,null,2))}</pre></div>`)},
 async Devices(){const d=await api("GET","/api/v1/devices");
   show(`<div class="card"><h3>Devices</h3>${table(d.devices,["id","name","host","port","adapter","transport","status","identity_trust","tier"])}

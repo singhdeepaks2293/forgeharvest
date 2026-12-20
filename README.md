@@ -1,11 +1,57 @@
-# ForgeHarvest (working name) — M4 GUI/API ops
+# ForgeHarvest (working name) — M5 scale/soak
 
 Separate read-only network collector. **M1 = schema + fixture +
 Populator contract + authenticated API. M2 = SSH lab EOS/IOS-XE.
 M3 = NX-OS/Junos/SR OS/SR Linux/FortiOS/PAN-OS adapters + SNMP +
-eAPI structured + parser overrides. M4 = GUI/API ops completion.**
+eAPI structured + parser overrides. M4 = GUI/API ops completion.
+M5 = scale/soak (bounded concurrency, backpressure, retention,
+backup/restore, crash recovery, simulated-fleet bench).**
 Plan v2.1 agreed 3/3 (Muse + Qwen4-Max + ChatGPT), 2026-12-20.
 Owner: Deepak Singh. Contributor: Muse.
+
+## M5 scale/soak (verified this machine, simulated fleet)
+- **Bounded concurrency:** admission control global (16) / per-site (4) /
+  per-credential (4) / per-device (1, single-flight), all settings-tunable
+  (`PUT /api/v1/settings`, validated ranges); saturated scope = **429**
+  with `retry_after_secs` + `Retry-After` header. Devices carry `site`.
+- **Queue backpressure:** `queue_capacity` (1000) on queued+running jobs;
+  full = 429, never unbounded growth. Async jobs (`POST /api/v1/jobs`
+  `{"async":true}` -> 202) run on a bounded worker pool (`workers`, 0 =
+  paused queue); sync job contract from M4 unchanged. Serve is threaded.
+- **Jitter:** deterministic hash jitter spreads schedule next-runs and
+  retry-after values (no fleet stampede, reproducible).
+- **Circuit breaker:** per site+credential, persisted; threshold failures
+  (5) open it for cooldown (300s), collect = 429, health = `degraded`,
+  success resets. (Auth breaker from M2 is separate and unchanged.)
+- **Retention/prune:** `POST /api/v1/retention/prune` (admin, dry-run
+  default) + `prune` CLI; old runs (latest per device always kept),
+  acked deliveries, finished jobs, handoffs, expired raw. Audit never pruned.
+- **Metrics/health:** `GET /api/v1/metrics` (+ `?format=prometheus`),
+  `GET /api/v1/limits`, health carries queue depth/breakers/DB bytes/
+  consumer lag. **61 routes / 50 OpenAPI paths.**
+- **Backup/restore:** `backup` CLI + `POST /api/v1/backup` (VACUUM INTO +
+  sha256 manifest); `restore` CLI verifies hash + integrity + tables,
+  refuses overwrite without `--force` (old DB kept aside). SQLite only:
+  users/pins/raw.key are separate state.
+- **Crash recovery:** serve startup + `recover` CLI/API: running jobs ->
+  `interrupted` (explicit retry only, never auto), partial `.tmp` exports
+  removed, interrupted runs never pullable.
+- **Bench/soak (simulated):** `bench` CLI, fixture parse + simulated SSH
+  latency + failure injection. 500x2: 950 ok, 687 dev/s; **5000x1: 4900 ok,
+  841 dev/s, DB 22.3 MB, RSS 20.8 MB**; soak 500x10: 4750 ok, DB linear
+  ~2.1 MB/cycle, RSS flat. Consumer-pull O(n) scan found by bench and
+  fixed to indexed claim (drain-100 3896 -> 279 ms). Full report:
+  `docs/m5-bench-report.md`. **No HA claim** (single binary/SQLite).
+- Tests: cargo **46/46** (M1 13 + M2 9 + M3 11 + M4 5 + M5 8);
+  E2E M5 **25/25**, M1 27/27, M4 48/48 regression.
+
+### Replicate M5 (simple steps)
+1. `export PATH=$HOME/.cargo/bin:$PATH && cargo test --offline`
+2. `python3 scripts/e2e_m5.py`
+3. `./target/debug/forgeharvest bench --state-dir /tmp/fh-bench5000 --devices 5000 --cycles 1 --concurrency 32 --fake-ssh-ms 5 --fail-every 50 --sites 20`
+4. `./target/debug/forgeharvest metrics --state-dir /tmp/fh-bench5000`
+5. Backup/restore: `backup --state-dir S --out /tmp/bk.db`, then
+   `restore --state-dir S2 --in /tmp/bk.db`. Prune: `prune --state-dir S --dry-run`.
 
 ## M4 GUI/API ops (verified this machine)
 - `serve` = GUI + API, `serve --no-ui` = API only (GUI 404, API same).
@@ -135,7 +181,7 @@ cd ../forgesot-populator && cargo run --offline -- plan \
 ```
 
 ## Gaps / next gates
-M5 scale/soak, SNMPv3 wire + real agent, successful jump
+SNMPv3 wire + real agent, successful jump
 verification, true pcap on owner's server, real-device access,
 browser-captured GUI screenshots, Dockerfile build verification —
 each needs owner say-so.

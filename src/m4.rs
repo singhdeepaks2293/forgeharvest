@@ -13,7 +13,7 @@ pub fn open_db(state: &Path) -> Result<Connection, String> {
     std::fs::create_dir_all(state).map_err(|e| e.to_string())?;
     let c = Connection::open(db_path(state)).map_err(|e| e.to_string())?;
     c.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+        "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;
          CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,name TEXT,host TEXT,port INTEGER,
            adapter TEXT,transport TEXT,username TEXT,cred_ref TEXT,fixture_dir TEXT,
            status TEXT DEFAULT 'provisional',identity_trust TEXT DEFAULT 'unverified-tofu',
@@ -40,6 +40,21 @@ pub fn open_db(state: &Path) -> Result<Connection, String> {
          INSERT OR IGNORE INTO settings VALUES('raw_opt_in_default','false');
          INSERT OR IGNORE INTO settings VALUES('schedule_enabled','true');",
     ).map_err(|e| e.to_string())?;
+    // M5 migrations (additive): device site, job body for worker pool
+    for (table, col, ddl) in [("devices","site","ALTER TABLE devices ADD COLUMN site TEXT DEFAULT 'default'"),
+                              ("jobs","body_json","ALTER TABLE jobs ADD COLUMN body_json TEXT DEFAULT '{}'")] {
+        let has: i64 = c.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name=?2",
+            params![table, col], |r| r.get(0)).unwrap_or(0);
+        if has == 0 { let _ = c.execute(ddl, []); }
+    }
+    let _ = crate::m5::ensure_m5_tables(&c);
+    for (k, v) in [("max_concurrent_global","16"),("max_concurrent_per_site","4"),
+        ("max_concurrent_per_credential","4"),("queue_capacity","1000"),
+        ("jitter_secs","60"),("breaker_threshold","5"),
+        ("breaker_cooldown_secs","300"),("retention_days","30"),("workers","4")] {
+        let _ = c.execute("INSERT OR IGNORE INTO settings VALUES(?1,?2)", params![k, v]);
+    }
     Ok(c)
 }
 
@@ -67,12 +82,31 @@ fn rows(c: &Connection, sql: &str, cols: &[&str]) -> Result<Vec<Value>, String> 
 }
 
 pub const DEVICE_COLS: &[&str] = &["id","name","host","port","adapter","transport","username",
-    "cred_ref","fixture_dir","status","identity_trust","fingerprint","tier","created_at","updated_at"];
+    "cred_ref","fixture_dir","status","identity_trust","fingerprint","tier","created_at","updated_at","site"];
 pub fn list_devices(c: &Connection) -> Result<Vec<Value>, String> {
     rows(c, &format!("SELECT {} FROM devices ORDER BY id", DEVICE_COLS.join(",")), DEVICE_COLS)
 }
 pub fn get_device(c: &Connection, id: &str) -> Result<Option<Value>, String> {
-    Ok(list_devices(c)?.into_iter().find(|d| d["id"] == id))
+    let mut st = c.prepare(&format!("SELECT {} FROM devices WHERE id=?1",
+        DEVICE_COLS.join(","))).map_err(|e| e.to_string())?;
+    let mut q = st.query(params![id]).map_err(|e| e.to_string())?;
+    match q.next().map_err(|e| e.to_string())? {
+        Some(r) => {
+            let mut m = serde_json::Map::new();
+            for (i, col) in DEVICE_COLS.iter().enumerate() {
+                let v: rusqlite::types::Value = r.get(i).map_err(|e| e.to_string())?;
+                m.insert(col.to_string(), match v {
+                    rusqlite::types::Value::Null => Value::Null,
+                    rusqlite::types::Value::Integer(i) => json!(i),
+                    rusqlite::types::Value::Real(f) => json!(f),
+                    rusqlite::types::Value::Text(t) => json!(t),
+                    rusqlite::types::Value::Blob(b) => json!(format!("<{} bytes>", b.len())),
+                });
+            }
+            Ok(Some(Value::Object(m)))
+        }
+        None => Ok(None),
+    }
 }
 pub fn upsert_device(c: &Connection, d: &Value, now: &str) -> Result<Value, String> {
     let id = d["id"].as_str().filter(|s| !s.is_empty())
@@ -89,10 +123,10 @@ pub fn upsert_device(c: &Connection, d: &Value, now: &str) -> Result<Value, Stri
         return Err("transport must be fixture|ssh|snmp|rest".into());
     }
     c.execute("INSERT INTO devices(id,name,host,port,adapter,transport,username,cred_ref,fixture_dir,
-        status,identity_trust,fingerprint,tier,created_at,updated_at)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14)
+        status,identity_trust,fingerprint,tier,created_at,updated_at,site)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14,?15)
         ON CONFLICT(id) DO UPDATE SET name=?2,host=?3,port=?4,adapter=?5,transport=?6,username=?7,
-        cred_ref=?8,fixture_dir=?9,status=?10,identity_trust=?11,fingerprint=?12,tier=?13,updated_at=?14",
+        cred_ref=?8,fixture_dir=?9,status=?10,identity_trust=?11,fingerprint=?12,tier=?13,updated_at=?14,site=?15",
         params![id, d["name"].as_str().unwrap_or(&id), d["host"].as_str().unwrap_or(""),
             d["port"].as_i64().unwrap_or(22), d["adapter"].as_str().unwrap_or("auto"), transport,
             d["username"].as_str().unwrap_or(""), cred, d["fixture_dir"].as_str().unwrap_or(""),
@@ -100,7 +134,7 @@ pub fn upsert_device(c: &Connection, d: &Value, now: &str) -> Result<Value, Stri
             d["identity_trust"].as_str().unwrap_or("unverified-tofu"),
             d["fingerprint"].as_str().unwrap_or(""),
             // tier never claimed above fixture at registration; collect stamps real tier
-            "fixture", now]).map_err(|e| e.to_string())?;
+            "fixture", now, d["site"].as_str().unwrap_or("default")]).map_err(|e| e.to_string())?;
     get_device(c, &id)?.ok_or_else(|| "device vanished".into())
 }
 pub fn delete_device(c: &Connection, id: &str) -> Result<bool, String> {
@@ -170,6 +204,28 @@ pub fn create_job(c: &Connection, id: &str, device_id: &str, kind: &str, now: &s
         .map_err(|e| e.to_string())?;
     get_job(c, id)?.ok_or_else(|| "job vanished".into())
 }
+pub fn create_job_body(c: &Connection, id: &str, device_id: &str, kind: &str,
+                       body: &Value, now: &str) -> Result<Value, String> {
+    create_job(c, id, device_id, kind, now)?;
+    c.execute("UPDATE jobs SET body_json=?2 WHERE id=?1",
+        params![id, canonical(body)]).map_err(|e| e.to_string())?;
+    get_job(c, id)?.ok_or_else(|| "job vanished".into())
+}
+pub fn claim_next_job(c: &Connection, now: &str) -> Result<Option<Value>, String> {
+    // atomic claim: only one worker wins queued->running
+    let id: Option<String> = c.query_row(
+        "SELECT id FROM jobs WHERE status='queued' ORDER BY created_at,id LIMIT 1",
+        [], |r| r.get(0)).ok();
+    let Some(id) = id else { return Ok(None) };
+    let n = c.execute("UPDATE jobs SET status='running',updated_at=?2,
+                       attempts=attempts+1 WHERE id=?1 AND status='queued'",
+        params![id, now]).map_err(|e| e.to_string())?;
+    if n == 0 { return Ok(None); }
+    let body: String = c.query_row("SELECT body_json FROM jobs WHERE id=?1",
+        params![id], |r| r.get(0)).unwrap_or_else(|_| "{}".into());
+    Ok(Some(json!({"job": get_job(c, &id)?.unwrap_or(json!({})),
+                   "body": serde_json::from_str::<Value>(&body).unwrap_or(json!({}))})))
+}
 pub fn update_job(c: &Connection, id: &str, status: &str, run_id: &str, detail: &str, now: &str)
     -> Result<(), String> {
     c.execute("UPDATE jobs SET status=?2,run_id=?3,detail=?4,updated_at=?5,
@@ -182,7 +238,26 @@ pub fn list_jobs(c: &Connection) -> Result<Vec<Value>, String> {
     rows(c, &format!("SELECT {} FROM jobs ORDER BY created_at DESC,id", JOB_COLS.join(",")), JOB_COLS)
 }
 pub fn get_job(c: &Connection, id: &str) -> Result<Option<Value>, String> {
-    Ok(list_jobs(c)?.into_iter().find(|j| j["id"] == id))
+    let mut st = c.prepare(&format!("SELECT {} FROM jobs WHERE id=?1",
+        JOB_COLS.join(","))).map_err(|e| e.to_string())?;
+    let mut q = st.query(params![id]).map_err(|e| e.to_string())?;
+    match q.next().map_err(|e| e.to_string())? {
+        Some(r) => {
+            let mut m = serde_json::Map::new();
+            for (i, col) in JOB_COLS.iter().enumerate() {
+                let v: rusqlite::types::Value = r.get(i).map_err(|e| e.to_string())?;
+                m.insert(col.to_string(), match v {
+                    rusqlite::types::Value::Null => Value::Null,
+                    rusqlite::types::Value::Integer(i) => json!(i),
+                    rusqlite::types::Value::Real(f) => json!(f),
+                    rusqlite::types::Value::Text(t) => json!(t),
+                    rusqlite::types::Value::Blob(b) => json!(format!("<{} bytes>", b.len())),
+                });
+            }
+            Ok(Some(Value::Object(m)))
+        }
+        None => Ok(None),
+    }
 }
 
 pub const SCHED_COLS: &[&str] = &["id","name","device_id","interval_secs","enabled","next_run_unix","last_run_unix"];
@@ -220,25 +295,37 @@ pub fn list_deliveries(c: &Connection, consumer: Option<&str>) -> Result<Vec<Val
         .into_iter().filter(|d| consumer.map(|x| d["consumer"] == x).unwrap_or(true)).collect())
 }
 pub fn pull_delivery(c: &Connection, consumer: &str, now: &str) -> Result<Option<Value>, String> {
-    // claim oldest queued for this consumer, else seed one from oldest unacked run
-    let mut ds = list_deliveries(c, Some(consumer))?;
-    if !ds.iter().any(|d| d["status"] == "queued" || d["status"] == "pulled") {
-        if let Some(run) = list_runs(c)?.into_iter().next() {
-            let run_id = run["run_id"].as_str().unwrap_or("");
-            c.execute("INSERT OR IGNORE INTO deliveries(id,consumer,run_id,status,created_at)
-                       VALUES(?1,?2,?3,'queued',?4)",
-                params![format!("del-{consumer}-{run_id}"), consumer, run_id, now])
-                .map_err(|e| e.to_string())?;
-            ds = list_deliveries(c, Some(consumer))?;
-        }
-    }
-    let Some(d) = ds.into_iter().find(|d| d["status"] == "queued" || d["status"] == "pulled") else {
-        return Ok(None);
+    // M5: indexed oldest-first claim (was full scan; bench showed O(n^2) drain)
+    let claim = |c: &Connection| -> Option<(String, String)> {
+        c.query_row("SELECT id,run_id FROM deliveries
+                     WHERE consumer=?1 AND status IN ('queued','pulled')
+                     ORDER BY created_at,id LIMIT 1",
+            params![consumer], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).ok()
     };
-    c.execute("UPDATE deliveries SET status='pulled' WHERE id=?1", params![d["id"].as_str().unwrap()])
+    let found = match claim(c) {
+        Some(x) => Some(x),
+        None => {
+            // seed one delivery from newest run for a first-time consumer
+            let run_id: Option<String> = c.query_row(
+                "SELECT run_id FROM runs ORDER BY created_at DESC,run_id DESC LIMIT 1",
+                [], |r| r.get(0)).ok();
+            match run_id {
+                Some(run_id) => {
+                    c.execute("INSERT OR IGNORE INTO deliveries(id,consumer,run_id,status,created_at)
+                               VALUES(?1,?2,?3,'queued',?4)",
+                        params![format!("del-{consumer}-{run_id}"), consumer, run_id, now])
+                        .map_err(|e| e.to_string())?;
+                    claim(c)
+                }
+                None => None,
+            }
+        }
+    };
+    let Some((delivery_id, run_id)) = found else { return Ok(None) };
+    c.execute("UPDATE deliveries SET status='pulled' WHERE id=?1", params![delivery_id])
         .map_err(|e| e.to_string())?;
-    let export = get_observed(c, d["run_id"].as_str().unwrap_or(""))?;
-    Ok(Some(json!({"delivery_id": d["id"], "consumer": consumer, "run_id": d["run_id"],
+    let export = get_observed(c, &run_id)?;
+    Ok(Some(json!({"delivery_id": delivery_id, "consumer": consumer, "run_id": run_id,
                    "status": "pulled", "export": export})))
 }
 pub fn ack_delivery(c: &Connection, id: &str, now: &str) -> Result<bool, String> {
@@ -269,7 +356,10 @@ pub fn get_settings(c: &Connection) -> Result<Value, String> {
 pub fn put_settings(c: &Connection, body: &Value) -> Result<Value, String> {
     let obj = body.as_object().ok_or("settings object required")?;
     for (k, v) in obj {
-        if !matches!(k.as_str(), "raw_retention_days" | "raw_opt_in_default" | "schedule_enabled") {
+        if crate::m5::SETTING_KEYS.contains(&k.as_str()) {
+            let val0 = match v { Value::String(s) => s.clone(), other => other.to_string() };
+            crate::m5::validate_setting(k, &val0)?;
+        } else if !matches!(k.as_str(), "raw_retention_days" | "raw_opt_in_default" | "schedule_enabled") {
             return Err(format!("unknown setting {k}"));
         }
         let val = match v { Value::String(s) => s.clone(), other => other.to_string() };
@@ -448,6 +538,11 @@ pub const ROUTES: &[(&str, &str, &str, &str)] = &[
     ("DELETE","/api/v1/raw/{run_id}","admin","delete raw ciphertext"),
     ("POST","/api/v1/tokens/rotate","admin","rotate any token (M1 compat)"),
     ("POST","/api/v1/tokens/revoke","admin","revoke any token (M1 compat)"),
+    ("GET","/api/v1/metrics","read","metrics JSON: queue, lag, breakers, db/rss (M5)"),
+    ("GET","/api/v1/limits","read","concurrency/queue/breaker/retention limits (M5)"),
+    ("POST","/api/v1/retention/prune","admin","retention prune (dry_run supported, audit kept) (M5)"),
+    ("POST","/api/v1/backup","admin","SQLite backup to state/backups + manifest (M5)"),
+    ("POST","/api/v1/recover","admin","crash recovery: running jobs -> interrupted (M5)"),
 ];
 pub fn openapi() -> Value {
     let mut paths = serde_json::Map::new();
