@@ -1,0 +1,3 @@
+Local Remote RemoteIf Protocol
+Gi1/0/1 sw-core-01 Te1/1/1 lldp
+sw-pune-01#

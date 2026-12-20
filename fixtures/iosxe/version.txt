@@ -1,0 +1,8 @@
+Hostname: rtr-pune-01
+Serial: SN100
+Model: ISR4451
+Version: 17.9.4
+MgmtIP: 10.0.1.1
+Platform: IOS-XE
+Fingerprint: SHA256:fixture-iosxe-hostkey
+rtr-pune-01#

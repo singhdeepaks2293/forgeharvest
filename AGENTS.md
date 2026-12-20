@@ -1,0 +1,2 @@
+# AGENTS.md
+ForgeHarvest (working name) separate collector. M1 schema+fixture+Populator contract+auth skeleton only. Zero device contact, tier=fixture, parsed-only default, config-backup absent v1, custom commands banned, RBAC+audit from first listener, file-import capped below device-verified. No M2 SSH/push/deploy/prod without owner say-so. Plan ~/workspace/forgeharvest-plan-v2.md v2.1, 3/3 AGREE. Honest fixture labels.

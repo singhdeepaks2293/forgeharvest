@@ -1,0 +1,4 @@
+Interface Admin Oper MTU Mode VLANs VRF Description
+Gi0/0/0 up up 1500 routed - - WAN uplink
+Gi0/0/1 up up 1500 access 10 - lan
+rtr-pune-01#

@@ -1,0 +1,4 @@
+Interface Admin Oper MTU Mode VLANs VRF Description
+Gi1/0/1 up up 1500 trunk 10,20-21 - uplink
+Gi1/0/2 up down 1500 access 99 - new port password CANARY-SECRET-123
+sw-pune-01#

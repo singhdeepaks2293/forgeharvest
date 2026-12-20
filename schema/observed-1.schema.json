@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "observed/1",
+  "title": "ForgeHarvest observed/1 export",
+  "type": "object",
+  "required": ["schema", "manifest", "devices"],
+  "properties": {
+    "schema": {"const": "observed/1"},
+    "manifest": {
+      "type": "object",
+      "required": ["run_id","collected_at","adapter","tier","identity_trust","finalized","canonical_hash"],
+      "properties": {
+        "tier": {"enum": ["fixture","lab","device-unverified","device-verified"]},
+        "identity_trust": {"enum": ["unverified-tofu","verified","quarantined"]},
+        "finalized": {"type": "boolean"},
+        "raw_ref": {"type": ["string","null"]}
+      }
+    },
+    "devices": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["serial","hostname","platform","interfaces","vlans","sections"],
+        "properties": {
+          "serial": {"type": ["string","null"]},
+          "serial_observability": {"enum": ["observed","unknown"]},
+          "interfaces": {"type":"array","items":{"type":"object",
+            "required":["name","raw_name","admin_status","oper_status","mode","ips"]}},
+          "evidence_only": {"type":"object"}
+        }
+      }
+    }
+  }
+}

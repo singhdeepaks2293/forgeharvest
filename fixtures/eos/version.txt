@@ -1,0 +1,8 @@
+Hostname: sw-pune-01.example.com
+Serial: SN001
+Model: DCS-7050
+Version: 4.28.0F
+MgmtIP: 10.0.0.1
+Platform: EOS
+Fingerprint: SHA256:fixture-eos-hostkey
+sw-pune-01#
