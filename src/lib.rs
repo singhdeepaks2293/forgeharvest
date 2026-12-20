@@ -1,6 +1,6 @@
-//! ForgeHarvest M1: observed/1 schema, fixture adapters, deterministic export,
-//! vault/breaker model, adversarial-output sandbox, identity quarantine.
-//! Zero device contact in M1. Tier is always `fixture` here.
+//! ForgeHarvest: observed/1 schema, fixture + SSH lab adapters, deterministic
+//! export, vault/breaker, adversarial-output sandbox, identity quarantine.
+//! M1 tier=fixture; M2 tier=lab only for actual drone SSH collection.
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub const SCHEMA: &str = "observed/1";
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.2.0";
+pub mod m2;
+pub mod ssh;
 pub const MAX_OUTPUT_BYTES: usize = 1_000_000;
 pub const MAX_OUTPUT_LINES: usize = 50_000;
 
@@ -196,18 +198,15 @@ fn cmd(p: &str, c: &str, parser: &str) -> CommandSpec {
     }
 }
 pub fn catalogue() -> Vec<AdapterSpec> {
-    let sections = |n: bool| {
-        let mut s = vec![
+    let sections = |_n: bool| {
+        vec![
             "inventory".into(),
             "interfaces".into(),
             "ips".into(),
             "vlans".into(),
             "vrfs".into(),
-        ];
-        if n {
-            s.push("neighbours".into());
-        }
-        s
+            "neighbours".into(),
+        ]
     };
     vec![
         AdapterSpec {
@@ -215,16 +214,17 @@ pub fn catalogue() -> Vec<AdapterSpec> {
             vendor: "Arista".into(),
             os: "EOS".into(),
             version: "1".into(),
-            tier: "fixture".into(),
-            transports: vec!["fixture".into()],
+            tier: "lab".into(),
+            transports: vec!["fixture".into(), "ssh".into()],
             session_init: vec!["terminal length 0".into()],
             supported_sections: sections(true),
             commands: vec![
                 cmd("inventory", "show version", "eos_version_v1"),
-                cmd("interfaces", "show interfaces status", "eos_interfaces_v1"),
+                cmd("interfaces", "show interfaces", "eos_interfaces_v2"),
                 cmd("ips", "show ip interface brief", "eos_ips_v1"),
-                cmd("vlans", "show vlan", "eos_vlans_v1"),
-                cmd("neighbours", "show lldp neighbors", "eos_neighbours_v1"),
+                cmd("vlans", "show vlan", "eos_vlans_v2"),
+                cmd("vrfs", "show vrf", "eos_vrfs_v2"),
+                cmd("neighbours", "show lldp neighbors", "eos_neighbours_v2"),
             ],
         },
         AdapterSpec {
@@ -232,15 +232,17 @@ pub fn catalogue() -> Vec<AdapterSpec> {
             vendor: "Cisco".into(),
             os: "IOS-XE".into(),
             version: "1".into(),
-            tier: "fixture".into(),
-            transports: vec!["fixture".into()],
+            tier: "lab".into(),
+            transports: vec!["fixture".into(), "ssh".into()],
             session_init: vec!["terminal length 0".into()],
             supported_sections: sections(false),
             commands: vec![
                 cmd("inventory", "show version", "iosxe_version_v1"),
-                cmd("interfaces", "show interfaces status", "iosxe_interfaces_v1"),
+                cmd("interfaces", "show interfaces", "iosxe_interfaces_v2"),
                 cmd("ips", "show ip interface brief", "iosxe_ips_v1"),
-                cmd("vlans", "show vlan brief", "iosxe_vlans_v1"),
+                cmd("vlans", "show vlan brief", "iosxe_vlans_v2"),
+                cmd("vrfs", "show vrf", "iosxe_vrfs_v2"),
+                cmd("neighbours", "show lldp neighbors", "iosxe_neighbours_v2"),
             ],
         },
     ]
@@ -623,6 +625,9 @@ pub fn identity_conflicts(devices: &[Value]) -> Vec<String> {
 }
 
 // ---------- Vault mock + breaker ----------
+pub fn lease_from_secret(cred_ref: String, secret: String, expires_at_unix: i64) -> Lease {
+    Lease { cred_ref, expires_at_unix, secret }
+}
 pub struct Lease {
     pub cred_ref: String,
     pub expires_at_unix: i64,
@@ -639,6 +644,19 @@ impl Lease {
     }
     pub fn secret_len(&self) -> usize {
         self.secret.len()
+    }
+    pub fn secret(&self) -> &str {
+        &self.secret
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // best-effort zeroize before free
+        let bytes = unsafe { self.secret.as_bytes_mut() };
+        for b in bytes.iter_mut() {
+            *b = 0;
+        }
+        self.secret.clear();
     }
 }
 #[derive(Default)]

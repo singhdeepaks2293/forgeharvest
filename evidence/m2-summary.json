@@ -1,0 +1,25 @@
+{
+  "proxy": {
+    "connections": 1,
+    "bytes_c2s": 1786,
+    "bytes_s2c": 6186
+  },
+  "eos_tier": "lab",
+  "ios_tier": "lab",
+  "eos_sections": {
+    "interfaces": "observed",
+    "inventory": "observed",
+    "ips": "observed",
+    "neighbours": "observed",
+    "vlans": "unsupported",
+    "vrfs": "observed"
+  },
+  "ios_sections": {
+    "interfaces": "observed",
+    "inventory": "observed",
+    "ips": "observed",
+    "neighbours": "observed",
+    "vlans": "unsupported",
+    "vrfs": "observed"
+  }
+}

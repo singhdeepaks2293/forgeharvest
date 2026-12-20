@@ -38,9 +38,9 @@ fn eos_fixture_shape_and_tier() {
 }
 
 #[test]
-fn iosxe_neighbours_unsupported_not_failed() {
+fn iosxe_neighbours_supported_missing_fixture_failed() {
     let e = collect_fixture("cisco-iosxe", Path::new("fixtures/iosxe"), &opts("r2")).unwrap();
-    assert_eq!(e["devices"][0]["sections"]["neighbours"]["state"], "unsupported");
+    assert_eq!(e["devices"][0]["sections"]["neighbours"]["state"], "failed");
     assert_eq!(e["devices"][0]["platform"], "IOS-XE");
 }
 

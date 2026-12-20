@@ -73,8 +73,21 @@ fn run(args: &[String]) -> Result<String, String> {
             validate_export(&v, &source)?;
             Ok(format!("valid schema={SCHEMA} tier={}\n", v["manifest"]["tier"].as_str().unwrap_or("")))
         }
+        Some("collect-ssh") => collect_ssh(args),
+        Some("repin") => {
+            let state = req(args, "--state-dir")?;
+            m2::repin(Path::new(&state), &req(args, "--endpoint")?,
+                &req(args, "--fingerprint")?, &req(args, "--actor")?, &req(args, "--reason")?)?;
+            Ok("repinned (audited)\n".into())
+        }
+        Some("breaker-reset") => {
+            let state = req(args, "--state-dir")?;
+            m2::breaker_reset(Path::new(&state), &req(args, "--cred-ref")?,
+                &req(args, "--endpoint")?, &req(args, "--actor")?)?;
+            Ok("breaker reset (audited)\n".into())
+        }
         Some("serve") => serve(args),
-        _ => Err("usage: forgeharvest catalogue|semantics|collect-fixture --adapter ID --dir D [--run-id R --out F --state-dir S --raw-opt-in]|export --state-dir S --run-id R|validate --file F [--source api|file]|serve --bind 127.0.0.1:PORT --users F --state-dir S [--no-ui]".into()),
+        _ => Err("usage: forgeharvest catalogue|semantics|collect-ssh --host H --port P --adapter auto|ID --username U --cred-ref env:VAR --state-dir S [--run-id R --out F --profiles a,b --jump-host H --jump-port P --jump-username U --jump-cred-ref env:VAR --expected-fingerprint SHA256:...]|repin --state-dir S --endpoint H:P --fingerprint F --actor A --reason R|breaker-reset --state-dir S --cred-ref C --endpoint H:P --actor A|collect-fixture --adapter ID --dir D [--run-id R --out F --state-dir S --raw-opt-in]|export --state-dir S --run-id R|validate --file F [--source api|file]|serve --bind 127.0.0.1:PORT --users F --state-dir S [--no-ui]".into()),
     }
 }
 
@@ -339,5 +352,177 @@ fn main() -> ExitCode {
             eprintln!("error: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+fn utc_now() -> String {
+    // seconds -> ISO8601 UTC without chrono (civil-from-days algorithm)
+    let secs = now_unix();
+    let (days, tod) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d,
+        tod / 3600, (tod % 3600) / 60, tod % 60)
+}
+
+fn collect_ssh(args: &[String]) -> Result<String, String> {
+    let host = req(args, "--host")?;
+    let port: u16 = arg(args, "--port").unwrap_or_else(|| "22".into())
+        .parse().map_err(|_| "bad --port".to_string())?;
+    let endpoint = format!("{host}:{port}");
+    let adapter_req = arg(args, "--adapter").unwrap_or_else(|| "auto".into());
+    let username = req(args, "--username")?;
+    let cred_ref = req(args, "--cred-ref")?;
+    let state = PathBuf::from(req(args, "--state-dir")?);
+    std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
+    let run_id = arg(args, "--run-id").unwrap_or_else(|| format!("run-ssh-{}", now_unix()));
+    let timeout = std::time::Duration::from_secs(
+        arg(args, "--timeout-secs").and_then(|v| v.parse().ok()).unwrap_or(15));
+    let profiles: Vec<String> = arg(args, "--profiles")
+        .unwrap_or_else(|| m2::PROFILES.join(","))
+        .split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    for p in &profiles {
+        if !m2::PROFILES.contains(&p.as_str()) {
+            return Err(format!("unknown profile {p} (custom commands banned v1)"));
+        }
+    }
+    if m2::breaker_open(&state, &cred_ref, &endpoint) {
+        return Err(format!("circuit breaker open for {cred_ref}@{endpoint}: reset by named user"));
+    }
+    let lease = m2::env_lease(&cred_ref, now_unix(), 300)?;
+    // expected fingerprint: explicit arg wins, else existing pin (handshake abort on change)
+    let pins_text = std::fs::read_to_string(state.join("pins.json")).unwrap_or_default();
+    let pins: Value = serde_json::from_str(&pins_text).unwrap_or(json!({}));
+    let expected = arg(args, "--expected-fingerprint")
+        .or_else(|| pins[&endpoint]["fingerprint"].as_str().map(|s| s.to_string()));
+
+    let jump_host = arg(args, "--jump-host");
+    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    let result = rt.block_on(async {
+        let session = if let Some(jh) = &jump_host {
+            let jport: u16 = arg(args, "--jump-port").unwrap_or_else(|| "22".into())
+                .parse().map_err(|_| "bad --jump-port".to_string())?;
+            let juser = req(args, "--jump-username")?;
+            let jref = req(args, "--jump-cred-ref")?;
+            let jlease = m2::env_lease(&jref, now_unix(), 300)?;
+            let jendpoint = format!("{jh}:{jport}");
+            let jexpected = pins[&jendpoint]["fingerprint"].as_str().map(|s| s.to_string());
+            ssh::SshSession::connect_via_jump(
+                jh, jport, &juser, jlease.secret(), jexpected,
+                &host, port, &username, lease.secret(), expected.clone(), timeout,
+            ).await
+        } else {
+            ssh::SshSession::connect(&host, port, &username, lease.secret(),
+                expected.clone(), timeout).await
+        };
+        let mut session = match session {
+            Ok(s) => s,
+            Err(e) => {
+                if e.contains("authentication failed") {
+                    let _ = m2::breaker_record_failure(&state, &cred_ref, &endpoint);
+                }
+                if e.contains("fingerprint mismatch") {
+                    let _ = audit_append(&state, "collector", "fingerprint-quarantine", &endpoint);
+                }
+                return Err(e);
+            }
+        };
+        let _ = m2::breaker_record_success(&state, &cred_ref, &endpoint);
+        let fingerprint = session.fingerprint.clone();
+        let jump_fp = session.jump_fingerprint.clone();
+        // pin check/record (TOFU unverified first time)
+        let trust = m2::check_pin(&state, &endpoint, &fingerprint)?;
+        if let (Some(jh), Some(jfp)) = (&jump_host, &jump_fp) {
+            let jport = arg(args, "--jump-port").unwrap_or_else(|| "22".into());
+            m2::check_pin(&state, &format!("{jh}:{jport}"), jfp)?;
+        }
+        // session-init from catalogue (terminal length 0), linted in exec()
+        for init in ["terminal length 0"] {
+            let _ = session.exec_shell(init, timeout).await;
+        }
+        // identify first: show version
+        let version_out = session.exec_shell("show version", timeout).await?;
+        let identified = m2::identify(&version_out)?;
+        let adapter_id = if adapter_req == "auto" {
+            identified.to_string()
+        } else if adapter_req == identified {
+            adapter_req.clone()
+        } else {
+            let _ = audit_append(&state, "collector", "identify-quarantine",
+                &format!("{endpoint} requested={adapter_req} identified={identified}"));
+            session.close().await;
+            return Err(format!(
+                "identify mismatch: requested {adapter_req}, device is {identified}: quarantine"));
+        };
+        let mut outputs: std::collections::BTreeMap<String, Result<String, String>> =
+            Default::default();
+        outputs.insert("inventory".into(), Ok(version_out));
+        for profile in &profiles {
+            if profile == "inventory" {
+                for cmd in m2::profile_commands(&adapter_id, "inventory") {
+                    if cmd == "show version" { continue; }
+                    let key = if cmd == "show hostname" { "hostname" } else { "inventory_hw" };
+                    outputs.insert(key.into(), session.exec_shell(cmd, timeout).await);
+                }
+                continue;
+            }
+            let cmds = m2::profile_commands(&adapter_id, profile);
+            let mut last: Result<String, String> = Err("no command".into());
+            for cmd in cmds {
+                last = session.exec_shell(cmd, timeout).await;
+            }
+            outputs.insert(profile.clone(), last);
+        }
+        session.close().await;
+        Ok::<_, String>((adapter_id, outputs, fingerprint, trust, jump_fp))
+    });
+    let (adapter_id, outputs, fingerprint, trust, jump_fp) = result?;
+    if lease.is_expired(now_unix()) {
+        return Err("credential lease expired during collect: sections failed".into());
+    }
+    let jump = jump_host.as_ref().map(|jh| json!({
+        "host": jh,
+        "port": arg(args, "--jump-port").unwrap_or_else(|| "22".into()),
+        "fingerprint": jump_fp.clone().unwrap_or_default(),
+    }));
+    let opts = m2::SshCollectOpts {
+        run_id: run_id.clone(),
+        collected_at: arg(args, "--collected-at").unwrap_or_else(utc_now),
+        tier: "lab".into(), // actual SSH session to lab drone just happened
+        fingerprint,
+        identity_trust: trust,
+        provisional: adapter_req == "auto",
+        cred_ref: cred_ref.clone(),
+        mgmt_ip: host.clone(),
+        jump,
+        raw_opt_in: args.iter().any(|a| a == "--raw-opt-in"),
+    };
+    let export = m2::collect_from_outputs(&adapter_id, &outputs, &opts)?;
+    validate_export(&export, "api")?;
+    finalize_run(&state, &export)?;
+    let _ = audit_append(&state, "collector", "collect-ssh",
+        &format!("{endpoint} adapter={adapter_id} run={run_id} tier=lab"));
+    let out = format!("{}\n", canonical(&export));
+    if let Some(path) = arg(args, "--out") {
+        std::fs::write(&path, &out).map_err(|e| e.to_string())?;
+        Ok(format!("wrote {path} tier=lab adapter={adapter_id} hash={}\n",
+            export["manifest"]["canonical_hash"].as_str().unwrap_or("")))
+    } else {
+        Ok(out)
     }
 }

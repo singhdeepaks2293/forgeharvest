@@ -1,59 +1,71 @@
-# ForgeHarvest (working name) — M1
+# ForgeHarvest (working name) — M2 SSH lab
 
 Separate read-only network collector. **M1 = schema + fixture adapters +
-Populator contract + authenticated API skeleton. Zero device contact.**
+Populator contract + authenticated API. M2 = SSH lab collect (EOS +
+IOS-XE drones) + identity/credential hardening.**
 Plan v2.1 agreed 3/3 (Muse + Qwen4-Max + ChatGPT), 2026-12-20.
 Owner: Deepak Singh. Contributor: Muse.
 
 ## Verified (lab, this machine)
-- `cargo test --offline` **13/13**; `python3 scripts/e2e_m1.py` **27/27**.
-- EOS + IOS-XE fixture adapters parse recorded output fail-closed
-  (truncated = section truncated, completeness false, never empty-as-absent;
-  neighbours unsupported on IOS-XE is distinct from failed).
-- Deterministic JCS-like canonical export: same input twice byte-identical,
-  tamper detected by hash, forged `device-verified` file import rejected
-  (file cap below device-verified, v2.1 trust anchor).
-- **Populator contract:** Populator `plan` runs unchanged on Harvest EOS
-  export; plan classes match Populator fixture plan
-  (harvest counts: documented-not-observed 3, no-op 2, undocumented 2,
-  direct-delete allowed/blocked 1/1; fixture adds baseline-create 1 for its
-  second device, absent in Harvest single-device export).
-- Secret canary in fixture description never reaches export or audit log
-  (redacted, count in manifest). Raw absent by default (`raw_ref: null`).
-- Serve API first listener: auth on every request (401 unauth/bad/rotated/
-  revoked), RBAC (consumer collect 403, viewer repin 403), CSRF header +
-  Origin + Host/DNS-rebinding defence, token rotate/revoke, hash-chained
-  audit, interrupted run not pullable.
-- Vault mock model: vault-down fail-closed, lease expiry, per-credential+
-  device breaker, secret never in Debug/logs. Adversarial sandbox: ANSI
-  strip, XML entity reject, size caps, override parse-only + ReDoS-shape reject.
-- Catalogue lint rejects pipe-write/debug/config/tech-support; no
-  config-backup profile in v1; custom commands banned.
+- `cargo test --offline` **22/22** (M1 13 + M2 9);
+  `python3 scripts/e2e_m1.py` **27/27**; `python3 scripts/e2e_m2.py` **28/28**.
+- **Live SSH collect from local NetworkSandbox drones** (EOS 12222,
+  IOS-XE 12223 in E2E): identify auto (provisional), session-init
+  `terminal length 0`, static catalogue only
+  (inventory/interfaces/ips/vlans/vrfs/neighbours), shell channel with
+  prompt sentinel, tier **`lab`** stamped only for these actual sessions.
+- Both drones: inventory/interfaces/ips/vrfs/neighbours `observed`,
+  LLDP neighbours cross-verified (each sees the other), **vlans
+  `unsupported`** — drone `show vlan` is a not-implemented stub,
+  reported honestly, never empty-as-absent.
+- Host-key pinning: first seen = `unverified-tofu` recorded in
+  `pins.json`; fresh-data-dir restart (new key) = quarantine;
+  `repin --actor --reason` audited, then trust `pinned`.
+- Credentials: `env:VAR` vault ref only, lease, vault-down fail-closed,
+  per-credential+endpoint breaker (3 auth failures → blocked even with
+  correct password → named-user `breaker-reset` → collect works).
+- Write rejection: custom/config-backup profile refused; catalogue lint
+  rejects configure/debug/pipe-write/tech-support before the wire.
+- Identify mismatch (EOS device, IOS-XE adapter requested) = quarantine.
+  Zero timeout = truncated failure, never partial-as-complete.
+- **Populator contract on lab export:** Populator `plan` runs unchanged
+  on the EOS lab export (counts: baseline-create 1,
+  direct-delete allowed/blocked 1/1, documented-not-observed 2).
+- Wire evidence: recording-proxy byte counts in
+  `evidence/m2-summary.json`; true pcap impossible in VM
+  (no tcpdump, CAP_NET_RAW dropped) — see `CAPTURE-LOG.md`, pcap owed
+  on owner's server.
 
-## Fixture / not yet real
-- Tier is **fixture** everywhere. No SSH/SNMP/API device collection (M2+),
-  no GUI (M4; `serve --no-ui` API only), vault is a mock interface,
-  fingerprints are fixture strings, identity_trust `unverified-tofu`.
-- Schema: `schema/observed-1.schema.json`; semantics: `docs/semantics.md`.
-  Validation in code is structural; full JSON-Schema engine not bundled.
+## Honest labels / not yet real
+- Tier `lab` = drone/emulator SSH only. **Not device-verified**, no real
+  hardware, no prod. Fixture collect still stamps `fixture`.
+- Jump host: direct-tcpip code path implemented and exercised, but the
+  drone **rejects forwarding** (`AdministrativelyProhibited`), so a
+  successful jump collect is **unverified**.
+- Vault is env-ref only (no LightVault/molecule lease API yet);
+  device account scope stamped unknown/broader-possible.
+- No SNMP/API/NETCONF (M3), no GUI (M4), config-backup absent v1 (D7),
+  custom commands banned v1 (D4), raw parsed-only default (D1).
 
 ## Replicate (simple steps)
 ```bash
 export PATH=$HOME/.cargo/bin:$PATH
 cargo test --offline
-python3 scripts/e2e_m1.py
-cargo run --offline -- collect-fixture --adapter arista-eos --dir fixtures/eos \
-  --run-id run-1 --out /tmp/export.json --state-dir /tmp/harvest-state
-cargo run --offline -- validate --file /tmp/export.json
+python3 scripts/e2e_m2.py   # starts drones itself, collects, cleans up
+# Manual: start drones (see ../NetworkSandbox/drones-virtual-switches/README.md),
+# set the lab password env var from that README (never commit it), then:
+export FORGEHARVEST_LAB_PW='<drone lab password>'
+cargo run --offline -- collect-ssh --host 127.0.0.1 --port 2222 \
+  --adapter auto --username admin --cred-ref env:FORGEHARVEST_LAB_PW \
+  --state-dir /tmp/harvest-state --run-id run-eos-lab --out /tmp/eos.json
+cargo run --offline -- validate --file /tmp/eos.json
 # Populator contract:
 cd ../forgesot-populator && cargo run --offline -- plan \
-  --observed /tmp/export.json --intended fixtures/intended.json \
+  --observed /tmp/eos.json --intended fixtures/intended.json \
   --mapping fixtures/mapping.json
-# Serve (users file: [{name, role, token_hash=sha256(token), revoked}]):
-cd ../forgeharvest && cargo run --offline -- serve --bind 127.0.0.1:8790 \
-  --users users.json --state-dir /tmp/harvest-state --no-ui
 ```
 
 ## Gaps / next gates
-M2 SSH lab EOS/IOS-XE + identity/vault hardening + packet capture needs
-owner say-so. Working name; re-check before relying on it as final.
+M3 more vendors + SNMP, successful jump verification, true pcap on
+owner's server, real-device access — each needs owner say-so.
+Working name; re-check before relying on it as final.
