@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 pub const SCHEMA: &str = "observed/1";
 pub const VERSION: &str = "0.6.0";
 pub mod forgereplica;
+pub mod host_guard;
 pub mod m2;
 pub mod m3;
 pub mod m4;

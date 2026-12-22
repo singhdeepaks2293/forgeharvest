@@ -157,6 +157,10 @@ impl Drop for App {
     fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); }
 }
 fn start_app(name: &str, fake: Option<&Fake>) -> App {
+    start_app_opts(name, fake, None, "127.0.0.1")
+}
+fn start_app_opts(name: &str, fake: Option<&Fake>,
+                  allowed_hosts: Option<&str>, redirect_host: &str) -> App {
     let port = TcpListener::bind("127.0.0.1:0").unwrap()
         .local_addr().unwrap().port();
     let dir = std::env::temp_dir()
@@ -181,12 +185,16 @@ fn start_app(name: &str, fake: Option<&Fake>) -> App {
             .env("MOLECULE_OIDC_CLIENT_ID", "forgeharvest")
             .env("MOLECULE_OIDC_CLIENT_SECRET", &fake.client_value)
             .env("MOLECULE_OIDC_REDIRECT_URI",
-                 format!("http://127.0.0.1:{port}/auth/oidc/callback"));
+                 format!("http://{redirect_host}:{port}/auth/oidc/callback"));
     } else {
         for k in ["MOLECULE_OIDC_ISSUER", "MOLECULE_OIDC_CLIENT_ID",
                   "MOLECULE_OIDC_CLIENT_SECRET", "MOLECULE_OIDC_REDIRECT_URI"] {
             cmd.env_remove(k);
         }
+    }
+    match allowed_hosts {
+        Some(value) => { cmd.env("FORGEHARVEST_ALLOWED_HOSTS", value); }
+        None => { cmd.env_remove("FORGEHARVEST_ALLOWED_HOSTS"); }
     }
     let child = cmd.spawn().unwrap();
     let app = App { port, state_dir, child, bg_value };
@@ -199,12 +207,18 @@ fn start_app(name: &str, fake: Option<&Fake>) -> App {
 fn http(app: &App, method: &str, path: &str,
         headers: &[(&str, &str)], body: &str)
     -> (u16, std::collections::BTreeMap<String, String>, String) {
+    http_host(app, method, path, &format!("127.0.0.1:{}", app.port),
+              headers, body)
+}
+fn http_host(app: &App, method: &str, path: &str, host: &str,
+             headers: &[(&str, &str)], body: &str)
+    -> (u16, std::collections::BTreeMap<String, String>, String) {
     let Ok(mut stream) = TcpStream::connect(("127.0.0.1", app.port)) else {
         return (0, Default::default(), String::new());
     };
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n\
                            Connection: close\r\nContent-Length: {}\r\n",
-                          app.port, body.len());
+                          body.len());
     for (k, v) in headers { req.push_str(&format!("{k}: {v}\r\n")); }
     req.push_str("\r\n");
     req.push_str(body);
@@ -230,7 +244,11 @@ fn qparam(url: &str, key: &str) -> String {
 }
 /// Drive login redirect -> callback. Returns (status, set-cookie, body).
 fn login(app: &App, fake: &Fake) -> (u16, String, String) {
-    let (status, headers, _) = http(app, "GET", "/auth/oidc/login", &[], "");
+    login_host(app, fake, &format!("127.0.0.1:{}", app.port))
+}
+fn login_host(app: &App, fake: &Fake, host: &str) -> (u16, String, String) {
+    let (status, headers, _) =
+        http_host(app, "GET", "/auth/oidc/login", host, &[], "");
     assert_eq!(status, 302, "login must redirect to issuer");
     let loc = headers.get("location").cloned().unwrap_or_default();
     assert!(loc.starts_with(&format!("{}/authorize?", fake.issuer)), "{loc}");
@@ -248,7 +266,7 @@ fn login(app: &App, fake: &Fake) -> (u16, String, String) {
     }
     let cb = format!("/auth/oidc/callback?code=fake-code&state={}",
                      m6::url_encode(&qparam(&loc, "state")));
-    let (status, headers, body) = http(app, "GET", &cb, &[], "");
+    let (status, headers, body) = http_host(app, "GET", &cb, host, &[], "");
     (status, headers.get("set-cookie").cloned().unwrap_or_default(), body)
 }
 fn cookie_pair(set_cookie: &str) -> String {
@@ -448,4 +466,90 @@ fn role_mapping_and_encoders() {
                                  "http://h/cb").is_none());
     assert!(m6::OidcConfig::new("http://issuer", "forgeharvest",
                                  String::new(), "http://h/cb").is_none());
+}
+
+#[test]
+fn allowed_hosts_lab_ip_gui_and_oidc_callback() {
+    // Parser: exact entries only; invalid/wildcard/URL config fails.
+    let defaults = host_guard::AllowedHosts::parse(None).unwrap();
+    assert!(defaults.allows_host_header("localhost:8790"));
+    assert!(defaults.allows_host_header("127.0.0.1:8790"));
+    assert!(defaults.allows_host_header("[::1]:8790"));
+    assert!(!defaults.allows_host_header("192.168.1.18:30882"));
+    for bad in ["", " ", "*.lab", "http://192.168.1.18",
+                "192.168.1.18/path", "192.168.1.999",
+                "forgeharvest.lab:0", "forgeharvest.lab:99999",
+                "192.168.1.18,,forgeharvest.lab", "bad_host"] {
+        assert!(host_guard::AllowedHosts::parse(Some(bad)).is_err(),
+                "config {bad:?} must be rejected");
+    }
+    let pinned = host_guard::AllowedHosts::parse(
+        Some("192.168.1.18:30882")).unwrap();
+    assert!(pinned.allows_host_header("192.168.1.18:30882"));
+    assert!(!pinned.allows_host_header("192.168.1.18:30883"));
+    assert!(!pinned.allows_host_header("192.168.1.18"));
+
+    let fake = start_fake();
+    fake.state.lock().unwrap().role = "admin".into();
+
+    // Default: lab IP is denied before GUI/OIDC routing.
+    let app = start_app("host-default", Some(&fake));
+    let lab_host = format!("192.168.1.18:{}", app.port);
+    for path in ["/", "/auth/oidc/status",
+                 "/auth/oidc/callback?code=x&state=y"] {
+        let (status, _, body) =
+            http_host(&app, "GET", path, &lab_host, &[], "");
+        assert_eq!(status, 403, "default lab Host {path}: {body}");
+        assert!(body.contains("host not allowed"), "{body}");
+    }
+    drop(app);
+
+    // Configured exact lab IP + DNS name: GUI and the full OIDC
+    // login/callback flow work at the lab address.
+    let app = start_app_opts(
+        "host-lab", Some(&fake),
+        Some("192.168.1.18, ForgeHarvest.Lab."),
+        "192.168.1.18");
+    let lab_host = format!("192.168.1.18:{}", app.port);
+    let (status, _, body) = http_host(&app, "GET", "/", &lab_host, &[], "");
+    assert_eq!(status, 200, "lab GUI: {body}");
+    assert!(body.contains("Login with Molecule"));
+    assert_eq!(http_host(&app, "GET", "/auth/oidc/status",
+                         &lab_host, &[], "").0, 200);
+    assert_eq!(http_host(&app, "GET", "/",
+                         &format!("forgeharvest.lab:{}", app.port),
+                         &[], "").0, 200);
+    // Loopback defaults remain available for Molecule's gateway probe.
+    assert_eq!(http_host(&app, "GET", "/auth/oidc/status",
+                         &format!("localhost:{}", app.port), &[], "").0, 200);
+    assert_eq!(http(&app, "GET", "/auth/oidc/status", &[], "").0, 200);
+
+    let (status, set_cookie, body) = login_host(&app, &fake, &lab_host);
+    assert_eq!(status, 302, "lab OIDC callback: {body}");
+    let cookie = cookie_pair(&set_cookie);
+    let (status, _, body) = http_host(
+        &app, "GET", "/api/v1/health", &lab_host,
+        &[("Cookie", &cookie)], "");
+    assert_eq!(status, 200, "lab health with SSO cookie: {body}");
+    assert!(body.contains("\"role\":\"admin\""), "{body}");
+
+    // Origin must still match the trusted Host exactly.
+    let good_origin = format!("http://{lab_host}");
+    assert_eq!(http_host(&app, "GET", "/", &lab_host,
+                         &[("Origin", &good_origin)], "").0, 200);
+    assert_eq!(http_host(&app, "GET", "/", &lab_host,
+                         &[("Origin", "http://192.168.1.19")], "").0, 403);
+
+    // No suffix, neighbouring-IP, or lookalike trust.
+    for denied in [format!("192.168.1.19:{}", app.port),
+                   format!("192.168.1.18.evil.example:{}", app.port),
+                   format!("evil192.168.1.18:{}", app.port),
+                   format!("forgeharvest.lab.evil.example:{}", app.port),
+                   format!("sub.forgeharvest.lab:{}", app.port),
+                   "192.168.1.18:notaport".to_string(),
+                   "192.168.1.18:0".to_string()] {
+        let (status, _, body) =
+            http_host(&app, "GET", "/", &denied, &[], "");
+        assert_eq!(status, 403, "Host {denied} must be denied: {body}");
+    }
 }

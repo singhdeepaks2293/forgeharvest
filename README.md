@@ -39,6 +39,17 @@ Owner: Deepak Singh. Contributor: Muse.
   (e.g. `http://127.0.0.1:8790/auth/oidc/callback`). All of issuer +
   secret + redirect URI required; unset/partial = SSO off, OIDC
   routes 503, GUI button hidden, break-glass local token unchanged.
+- **Trusted Hosts (GUI/API/OIDC callback):** loopback
+  (`localhost`, `127.0.0.1`, `[::1]`) is always allowed. Serving the
+  GUI/callback at a LAN address additionally requires the exact host
+  in `FORGEHARVEST_ALLOWED_HOSTS`, e.g.
+  `FORGEHARVEST_ALLOWED_HOSTS=192.168.1.18` with redirect URI
+  `http://192.168.1.18:<port>/auth/oidc/callback`. Comma-separated
+  exact host names/IPs only — no wildcards, schemes, paths, or suffix
+  matching; an entry may pin a port (`192.168.1.18:30882`), otherwise
+  that exact host is trusted on any port. Invalid values fail serve
+  startup; every other Host still gets 403 `host not allowed`, and a
+  present Origin must match the Host authority.
 - **Routes:** `GET /auth/oidc/status` (public, configured? only),
   `GET /auth/oidc/login` (302 to issuer; state + nonce + PKCE S256,
   scope `openid profile email`), `GET /auth/oidc/callback`
@@ -72,7 +83,9 @@ Owner: Deepak Singh. Contributor: Muse.
 - **GUI:** "Login with Molecule" button appears only when
   `/auth/oidc/status` says configured; break-glass token field kept;
   Sign out clears the SSO session. Cookie session auto-loads.
-- Tests: cargo **50/50** (M1 13 + M2 9 + M3 11 + M4 5 + M5 8 + M6 4);
+- Tests: cargo **62/62** (M1 13 + M2 9 + M3 11 + M4 5 + M5 8 + M6 5
+  + ForgeReplica broker 11, incl. configured lab-IP Host GUI + full
+  OIDC callback and exact-host rejection cases);
   M6 runs the real binary against a fake ES256 issuer: callback
   roles admin/l3/operator/viewer, downgrade incl. live session,
   expired, wrong aud, state mismatch + replay, nonce mismatch,

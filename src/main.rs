@@ -174,7 +174,7 @@ fn run(args: &[String]) -> Result<String, String> {
                 Ok(format!("{}\n", canonical(&m5::metrics(&state, now_unix()))))
             }
         }
-        _ => Err("usage: forgeharvest catalogue|semantics|collect-ssh --host H --port P --adapter auto|ID --username U --cred-ref env:VAR|forgereplica:<device> --state-dir S [--forgereplica-api URL --forgereplica-identity ID] | broker-check --forgereplica-device ID [--operation ssh-auth|snmp-v2c|snmp-v3|enable-auth --forgereplica-api URL --forgereplica-identity ID] (env FORGEREPLICA_API/FORGEREPLICA_ADAPTER_TOKEN/FORGEREPLICA_IDENTITY) [--run-id R --out F --profiles a,b --jump-host H --jump-port P --jump-username U --jump-cred-ref env:VAR --expected-fingerprint SHA256:...]|repin --state-dir S --endpoint H:P --fingerprint F --actor A --reason R|breaker-reset --state-dir S --cred-ref C --endpoint H:P --actor A|collect-fixture --adapter ID --dir D [--run-id R --out F --state-dir S --raw-opt-in]|export --state-dir S --run-id R|validate --file F [--source api|file]|bench --state-dir S [--devices 500 --cycles 1 --concurrency 16 --fake-ssh-ms 5 --fail-every 0 --sites 10 --out F]|prune --state-dir S [--dry-run --retention-days N]|backup --state-dir S --out F|restore --state-dir S --in F [--force]|recover --state-dir S|metrics --state-dir S [--prometheus]|serve --bind 127.0.0.1:PORT --users F --state-dir S [--no-ui]".into()),
+        _ => Err("usage: forgeharvest catalogue|semantics|collect-ssh --host H --port P --adapter auto|ID --username U --cred-ref env:VAR|forgereplica:<device> --state-dir S [--forgereplica-api URL --forgereplica-identity ID] | broker-check --forgereplica-device ID [--operation ssh-auth|snmp-v2c|snmp-v3|enable-auth --forgereplica-api URL --forgereplica-identity ID] (env FORGEREPLICA_API/FORGEREPLICA_ADAPTER_TOKEN/FORGEREPLICA_IDENTITY) [--run-id R --out F --profiles a,b --jump-host H --jump-port P --jump-username U --jump-cred-ref env:VAR --expected-fingerprint SHA256:...]|repin --state-dir S --endpoint H:P --fingerprint F --actor A --reason R|breaker-reset --state-dir S --cred-ref C --endpoint H:P --actor A|collect-fixture --adapter ID --dir D [--run-id R --out F --state-dir S --raw-opt-in]|export --state-dir S --run-id R|validate --file F [--source api|file]|bench --state-dir S [--devices 500 --cycles 1 --concurrency 16 --fake-ssh-ms 5 --fail-every 0 --sites 10 --out F]|prune --state-dir S [--dry-run --retention-days N]|backup --state-dir S --out F|restore --state-dir S --in F [--force]|recover --state-dir S|metrics --state-dir S [--prometheus]|serve --bind 127.0.0.1:PORT --users F --state-dir S [--no-ui] (env FORGEHARVEST_ALLOWED_HOSTS=exact-host[,host:port] adds trusted GUI/API/OIDC Host values; loopback always allowed)".into()),
     }
 }
 
@@ -412,6 +412,10 @@ fn serve(args: &[String]) -> Result<String, String> {
     let users_path = PathBuf::from(req(args, "--users")?);
     let state = PathBuf::from(req(args, "--state-dir")?);
     let ui = !args.iter().any(|a| a == "--no-ui");
+    // Validate trusted Host configuration before opening state or
+    // accepting work: a typo must fail loudly, never widen or silently
+    // narrow the DNS-rebinding defence.
+    let allowed_hosts = host_guard::AllowedHosts::from_env()?;
     std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     if let Ok(c) = m4::open_db(&state) { m4::import_legacy_runs(&c, &state, &utc_now()); }
     // M5 crash recovery before accepting work
@@ -463,11 +467,13 @@ fn serve(args: &[String]) -> Result<String, String> {
         });
     }
     let listener = TcpListener::bind(&bind).map_err(|e| e.to_string())?;
-    eprintln!("forgeharvest serve {bind} ui={} auth=on rbac=on sqlite={}",
-        if ui { "on" } else { "off" }, m4::db_path(&state).display());
+    eprintln!("forgeharvest serve {bind} ui={} auth=on rbac=on allowed_hosts={} sqlite={}",
+        if ui { "on" } else { "off" }, allowed_hosts.display_list(),
+        m4::db_path(&state).display());
     for stream in listener.incoming() {
         let stream = match stream { Ok(s) => s, Err(_) => continue };
-        let (users_path, state) = (users_path.clone(), state.clone());
+        let (users_path, state, allowed_hosts) =
+            (users_path.clone(), state.clone(), allowed_hosts.clone());
         std::thread::spawn(move || {
         let mut stream = stream;
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
@@ -495,7 +501,7 @@ fn serve(args: &[String]) -> Result<String, String> {
             }
         }
         let text = String::from_utf8_lossy(&buf).to_string();
-        let r = handle(&text, &users_path, &state, ui);
+        let r = handle(&text, &users_path, &state, ui, &allowed_hosts);
         let reason = match r.status {
             200 => "OK", 201 => "Created", 400 => "Bad Request", 401 => "Unauthorized",
             302 => "Found", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict",
@@ -542,7 +548,8 @@ fn governance(state: &Path) -> Value {
     })
 }
 
-fn handle(text: &str, users_path: &Path, state: &Path, ui: bool) -> Resp {
+fn handle(text: &str, users_path: &Path, state: &Path, ui: bool,
+          allowed_hosts: &host_guard::AllowedHosts) -> Resp {
     let mut lines = text.lines();
     let first = lines.next().unwrap_or("");
     let mut parts = first.split_whitespace();
@@ -559,14 +566,12 @@ fn handle(text: &str, users_path: &Path, state: &Path, ui: bool) -> Resp {
         }
     }
     let host = headers.get("host").cloned().unwrap_or_default();
-    let host_name = host.split(':').next().unwrap_or("");
-    if !matches!(host_name, "127.0.0.1" | "localhost" | "[::1]") {
+    if !allowed_hosts.allows_host_header(&host) {
         audit(state, "anonymous", "rebinding-denied", &host);
         return resp(403, json!({"error": "host not allowed"}));
     }
     if let Some(origin) = headers.get("origin") {
-        let ok = origin == &format!("http://{host}") || origin == &format!("https://{host}");
-        if !ok {
+        if !allowed_hosts.origin_matches_host(origin, &host) {
             audit(state, "anonymous", "csrf-denied", origin);
             return resp(403, json!({"error": "origin not allowed"}));
         }
