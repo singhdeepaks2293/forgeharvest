@@ -94,6 +94,7 @@ fn run(args: &[String]) -> Result<String, String> {
             Ok(format!("valid schema={SCHEMA} tier={}\n", v["manifest"]["tier"].as_str().unwrap_or("")))
         }
         Some("collect-ssh") => collect_ssh(args),
+        Some("broker-check") => broker_check(args),
         Some("capabilities") => Ok(format!("{}\n", canonical(&m3::capability_matrix()))),
         Some("collect-structured") => {
             let opts = CollectOpts {
@@ -173,7 +174,7 @@ fn run(args: &[String]) -> Result<String, String> {
                 Ok(format!("{}\n", canonical(&m5::metrics(&state, now_unix()))))
             }
         }
-        _ => Err("usage: forgeharvest catalogue|semantics|collect-ssh --host H --port P --adapter auto|ID --username U --cred-ref env:VAR --state-dir S [--run-id R --out F --profiles a,b --jump-host H --jump-port P --jump-username U --jump-cred-ref env:VAR --expected-fingerprint SHA256:...]|repin --state-dir S --endpoint H:P --fingerprint F --actor A --reason R|breaker-reset --state-dir S --cred-ref C --endpoint H:P --actor A|collect-fixture --adapter ID --dir D [--run-id R --out F --state-dir S --raw-opt-in]|export --state-dir S --run-id R|validate --file F [--source api|file]|bench --state-dir S [--devices 500 --cycles 1 --concurrency 16 --fake-ssh-ms 5 --fail-every 0 --sites 10 --out F]|prune --state-dir S [--dry-run --retention-days N]|backup --state-dir S --out F|restore --state-dir S --in F [--force]|recover --state-dir S|metrics --state-dir S [--prometheus]|serve --bind 127.0.0.1:PORT --users F --state-dir S [--no-ui]".into()),
+        _ => Err("usage: forgeharvest catalogue|semantics|collect-ssh --host H --port P --adapter auto|ID --username U --cred-ref env:VAR|forgereplica:<device> --state-dir S [--forgereplica-api URL --forgereplica-identity ID] | broker-check --forgereplica-device ID [--operation ssh-auth|snmp-v2c|snmp-v3|enable-auth --forgereplica-api URL --forgereplica-identity ID] (env FORGEREPLICA_API/FORGEREPLICA_ADAPTER_TOKEN/FORGEREPLICA_IDENTITY) [--run-id R --out F --profiles a,b --jump-host H --jump-port P --jump-username U --jump-cred-ref env:VAR --expected-fingerprint SHA256:...]|repin --state-dir S --endpoint H:P --fingerprint F --actor A --reason R|breaker-reset --state-dir S --cred-ref C --endpoint H:P --actor A|collect-fixture --adapter ID --dir D [--run-id R --out F --state-dir S --raw-opt-in]|export --state-dir S --run-id R|validate --file F [--source api|file]|bench --state-dir S [--devices 500 --cycles 1 --concurrency 16 --fake-ssh-ms 5 --fail-every 0 --sites 10 --out F]|prune --state-dir S [--dry-run --retention-days N]|backup --state-dir S --out F|restore --state-dir S --in F [--force]|recover --state-dir S|metrics --state-dir S [--prometheus]|serve --bind 127.0.0.1:PORT --users F --state-dir S [--no-ui]".into()),
     }
 }
 
@@ -207,6 +208,43 @@ fn audit(state: &Path, actor: &str, action: &str, detail: &str) {
     if let Ok(c) = m4::open_db(state) {
         m4::audit_db(&c, actor, action, detail, &hash, &utc_now());
     }
+}
+
+/// Device cred_ref wins; a bare `forgereplica_device` in the collect body
+/// only fills an empty cred_ref (never overrides a configured credential).
+fn collect_cred_ref(device: &Value, body: &Value) -> String {
+    let cred = device["cred_ref"].as_str().unwrap_or("");
+    if !cred.is_empty() { return cred.to_string(); }
+    match body["forgereplica_device"].as_str().filter(|s| !s.is_empty()) {
+        Some(d) => format!("forgereplica:{d}"),
+        None => String::new(),
+    }
+}
+/// Non-secret ForgeReplica config may ride the collect body; the adapter
+/// token never does (serve-process env only).
+fn push_forgereplica_args(a: &mut Vec<String>, body: &Value) {
+    if let Some(api) = body["forgereplica_api"].as_str().filter(|s| !s.is_empty()) {
+        a.push("--forgereplica-api".into()); a.push(api.into());
+    }
+    if let Some(id) = body["forgereplica_identity"].as_str().filter(|s| !s.is_empty()) {
+        a.push("--forgereplica-identity".into()); a.push(id.into());
+    }
+}
+
+/// Metadata-only broker smoke: lease + redeem, report device/operation/
+/// username and that a secret was present — never the secret itself.
+/// Burns one single-use lease (a fresh lease is issued per check).
+fn broker_check(args: &[String]) -> Result<String, String> {
+    let device = req(args, "--forgereplica-device")?;
+    let operation = arg(args, "--operation").unwrap_or_else(|| "ssh-auth".into());
+    let cfg = forgereplica::BrokerConfig::from_env(
+        arg(args, "--forgereplica-api").as_deref(),
+        arg(args, "--forgereplica-identity").as_deref())?;
+    let cred = forgereplica::broker_lease(&cfg, &device, &operation, now_unix())?;
+    Ok(format!("forgereplica broker ok device={} operation={} username={} secret_present={}\n",
+        cred.device, cred.operation,
+        cred.username.as_deref().unwrap_or(""),
+        cred.lease.secret_len() > 0))
 }
 
 /// Execute one collect (fixture dir, device fixture/ssh/snmp). Job + run in SQLite.
@@ -270,27 +308,30 @@ fn execute_collect(state: &Path, body: &Value, actor: &str, kind: &str) -> Resul
         match transport.as_str() {
             "ssh" => {
                 let d = device.as_ref().unwrap();
+                let cred = collect_cred_ref(d, body);
                 let mut a: Vec<String> = vec!["forgeharvest".into(), "collect-ssh".into(),
                     "--host".into(), d["host"].as_str().unwrap_or("").into(),
                     "--port".into(), d["port"].as_i64().unwrap_or(22).to_string(),
                     "--adapter".into(), body["adapter"].as_str()
                         .unwrap_or(d["adapter"].as_str().unwrap_or("auto")).into(),
                     "--username".into(), d["username"].as_str().unwrap_or("").into(),
-                    "--cred-ref".into(), d["cred_ref"].as_str().unwrap_or("").into(),
+                    "--cred-ref".into(), cred,
                     "--state-dir".into(), state.to_string_lossy().into(),
                     "--run-id".into(), run_id.clone()];
+                push_forgereplica_args(&mut a, body);
                 if body["raw_opt_in"].as_bool().unwrap_or(false) { a.push("--raw-opt-in".into()); }
                 collect_ssh(&a)?;
                 load_finalized(state, &run_id)
             }
             "snmp" => {
                 let d = device.as_ref().unwrap();
-                let a: Vec<String> = vec!["forgeharvest".into(), "collect-snmp".into(),
+                let mut a: Vec<String> = vec!["forgeharvest".into(), "collect-snmp".into(),
                     "--host".into(), d["host"].as_str().unwrap_or("").into(),
                     "--port".into(), d["port"].as_i64().unwrap_or(161).to_string(),
-                    "--cred-ref".into(), d["cred_ref"].as_str().unwrap_or("").into(),
+                    "--cred-ref".into(), collect_cred_ref(d, body),
                     "--state-dir".into(), state.to_string_lossy().into(),
                     "--run-id".into(), run_id.clone(), "--tier".into(), "lab".into()];
+                push_forgereplica_args(&mut a, body);
                 collect_snmp_cli(&a)?;
                 load_finalized(state, &run_id)
             }
@@ -1289,7 +1330,7 @@ fn collect_ssh(args: &[String]) -> Result<String, String> {
         .parse().map_err(|_| "bad --port".to_string())?;
     let endpoint = format!("{host}:{port}");
     let adapter_req = arg(args, "--adapter").unwrap_or_else(|| "auto".into());
-    let username = req(args, "--username")?;
+    let username_arg = arg(args, "--username").unwrap_or_default();
     let cred_ref = req(args, "--cred-ref")?;
     let state = PathBuf::from(req(args, "--state-dir")?);
     std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
@@ -1307,7 +1348,18 @@ fn collect_ssh(args: &[String]) -> Result<String, String> {
     if m2::breaker_open(&state, &cred_ref, &endpoint) {
         return Err(format!("circuit breaker open for {cred_ref}@{endpoint}: reset by named user"));
     }
-    let lease = m2::env_lease(&cred_ref, now_unix(), 300)?;
+    let broker = forgereplica::resolve_credential(&cred_ref, "ssh-auth",
+        arg(args, "--forgereplica-api").as_deref(),
+        arg(args, "--forgereplica-identity").as_deref(), now_unix())?;
+    // Broker username is authoritative for a ForgeReplica device; the
+    // env-vault path keeps requiring --username exactly as before.
+    let username = broker.username.clone()
+        .filter(|_| forgereplica::is_forgereplica_ref(&cred_ref))
+        .unwrap_or(username_arg);
+    if username.is_empty() {
+        return Err("missing --username (broker supplied none)".into());
+    }
+    let lease = broker.lease;
     // expected fingerprint: explicit arg wins, else existing pin (handshake abort on change)
     let pins_text = std::fs::read_to_string(state.join("pins.json")).unwrap_or_default();
     let pins: Value = serde_json::from_str(&pins_text).unwrap_or(json!({}));
@@ -1315,18 +1367,33 @@ fn collect_ssh(args: &[String]) -> Result<String, String> {
         .or_else(|| pins[&endpoint]["fingerprint"].as_str().map(|s| s.to_string()));
 
     let jump_host = arg(args, "--jump-host");
+    let jump_cred = match &jump_host {
+        Some(_) => {
+            let juser_arg = arg(args, "--jump-username").unwrap_or_default();
+            let jref = req(args, "--jump-cred-ref")?;
+            let jb = forgereplica::resolve_credential(&jref, "ssh-auth",
+                arg(args, "--forgereplica-api").as_deref(),
+                arg(args, "--forgereplica-identity").as_deref(), now_unix())?;
+            let juser = jb.username.clone()
+                .filter(|_| forgereplica::is_forgereplica_ref(&jref))
+                .unwrap_or(juser_arg);
+            if juser.is_empty() {
+                return Err("missing --jump-username (broker supplied none)".into());
+            }
+            Some((juser, jb.lease))
+        }
+        None => None,
+    };
     let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let result = rt.block_on(async {
         let session = if let Some(jh) = &jump_host {
             let jport: u16 = arg(args, "--jump-port").unwrap_or_else(|| "22".into())
                 .parse().map_err(|_| "bad --jump-port".to_string())?;
-            let juser = req(args, "--jump-username")?;
-            let jref = req(args, "--jump-cred-ref")?;
-            let jlease = m2::env_lease(&jref, now_unix(), 300)?;
+            let (juser, jlease) = jump_cred.as_ref().unwrap();
             let jendpoint = format!("{jh}:{jport}");
             let jexpected = pins[&jendpoint]["fingerprint"].as_str().map(|s| s.to_string());
             ssh::SshSession::connect_via_jump(
-                jh, jport, &juser, jlease.secret(), jexpected,
+                jh, jport, juser, jlease.secret(), jexpected,
                 &host, port, &username, lease.secret(), expected.clone(), timeout,
             ).await
         } else {
@@ -1471,7 +1538,10 @@ fn collect_snmp_cli(args: &[String]) -> Result<String, String> {
     let port: u16 = arg(args, "--port").unwrap_or_else(|| "161".into())
         .parse().map_err(|_| "bad --port".to_string())?;
     let cred_ref = req(args, "--cred-ref")?;
-    let lease = m2::env_lease(&cred_ref, now_unix(), 300)?;
+    let broker = forgereplica::resolve_credential(&cred_ref, "snmp-v2c",
+        arg(args, "--forgereplica-api").as_deref(),
+        arg(args, "--forgereplica-identity").as_deref(), now_unix())?;
+    let lease = broker.lease;
     let opts = m3::M3Opts {
         run_id: arg(args, "--run-id").unwrap_or_else(|| format!("run-snmp-{}", now_unix())),
         collected_at: arg(args, "--collected-at").unwrap_or_else(utc_now),

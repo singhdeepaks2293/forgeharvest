@@ -10,6 +10,28 @@ M6 = Molecule OIDC relying party (SSO, break-glass local kept).**
 Plan v2.1 agreed 3/3 (Muse + Qwen4-Max + ChatGPT), 2026-12-20.
 Owner: Deepak Singh. Contributor: Muse.
 
+## ForgeReplica broker client (mock-verified; live smoke owed)
+- Credential ref `forgereplica:<device>` (device record, `collect-ssh`,
+  `collect-snmp`, jump ref) leases via
+  `POST /api/credentials/lease` (adapter/operator bearer, opaque
+  reference only) and redeems over the per-identity Unix socket
+  (u32-BE length-prefixed JSON). Plaintext lives only in Harvest memory
+  for the direct device auth exchange — never logged/stored/REST,
+  ForgeReplica never proxies transport. Replay/scope/identity/socket
+  mismatch, expiry, or plaintext in a lease response all fail closed;
+  no fallback to `env:` (existing env-vault path unchanged).
+- Config: `FORGEREPLICA_API` + `FORGEREPLICA_ADAPTER_TOKEN` (env only,
+  never argv) + optional `FORGEREPLICA_IDENTITY`; CLI overrides
+  `--forgereplica-api/--forgereplica-identity`. http API is loopback-only
+  (bearer in clear), https anywhere. Broker username wins for
+  `forgereplica:` SSH targets; `unknown1` is never lease-able.
+- Smoke (metadata only, burns one single-use lease, prints no secret):
+  `forgeharvest broker-check --forgereplica-device leaf1`.
+  Verified vs mock lease/redeem in `tests/forgereplica.rs` (11 tests);
+  live ForgeReplica smoke not yet run — not a device-verified claim.
+  SNMPv3 wire and enable-auth dialogue remain unimplemented in Harvest
+  (client enum supports both operations; collect uses ssh-auth/snmp-v2c).
+
 ## M6 Molecule SSO (OIDC relying party, verified vs fake issuer)
 - **Config (env only, secret never logged/stored):**
   `MOLECULE_OIDC_ISSUER`, `MOLECULE_OIDC_CLIENT_ID=forgeharvest`,

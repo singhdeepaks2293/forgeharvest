@@ -116,9 +116,11 @@ pub fn upsert_device(c: &Connection, d: &Value, now: &str) -> Result<Value, Stri
         return Err("device id: alnum/-/_ only".into());
     }
     let cred = d["cred_ref"].as_str().unwrap_or("");
-    if !cred.is_empty() && !cred.starts_with("env:") && !cred.starts_with("vault:") {
-        return Err("cred_ref must be env:VAR or vault:ref (values never stored)".into());
+    if !cred.is_empty() && !cred.starts_with("env:") && !cred.starts_with("vault:")
+        && !crate::forgereplica::is_forgereplica_ref(cred) {
+        return Err("cred_ref must be env:VAR, vault:ref or forgereplica:<device> (values never stored)".into());
     }
+    if let Some(r) = crate::forgereplica::parse_ref(cred) { r?; }
     let transport = d["transport"].as_str().unwrap_or("fixture");
     if !matches!(transport, "fixture" | "ssh" | "snmp" | "rest") {
         return Err("transport must be fixture|ssh|snmp|rest".into());
