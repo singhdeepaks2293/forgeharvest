@@ -181,8 +181,17 @@ struct Resp {
     status: u16,
     body: Value,
     text: Option<(String, String)>, // (content-type, body) for GUI HTML
+    headers: Vec<(String, String)>, // extra headers (OIDC Location/Set-Cookie)
 }
-fn resp(status: u16, body: Value) -> Resp { Resp { status, body, text: None } }
+fn resp(status: u16, body: Value) -> Resp {
+    Resp { status, body, text: None, headers: Vec::new() }
+}
+fn redirect(location: &str, set_cookie: Option<String>) -> Resp {
+    let mut headers = vec![("Location".into(), location.to_string())];
+    if let Some(c) = set_cookie { headers.push(("Set-Cookie".into(), c)); }
+    Resp { status: 302, body: json!({"redirect": location}),
+           text: Some(("text/plain".into(), String::new())), headers }
+}
 fn role_allowed(role: &str, action: &str) -> bool {
     match action {
         "read" => matches!(role, "admin" | "operator" | "viewer"),
@@ -448,7 +457,8 @@ fn serve(args: &[String]) -> Result<String, String> {
         let r = handle(&text, &users_path, &state, ui);
         let reason = match r.status {
             200 => "OK", 201 => "Created", 400 => "Bad Request", 401 => "Unauthorized",
-            403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", 429 => "Too Many Requests", _ => "Error",
+            302 => "Found", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict",
+            429 => "Too Many Requests", 503 => "Service Unavailable", _ => "Error",
         };
         let (ctype, body) = match &r.text {
             Some((ct, b)) => (ct.clone(), b.clone()),
@@ -458,9 +468,11 @@ fn serve(args: &[String]) -> Result<String, String> {
             r.body["retry_after_secs"].as_i64()
                 .map(|n| format!("Retry-After: {n}\r\n")).unwrap_or_default()
         } else { String::new() };
+        let extra: String = r.headers.iter()
+            .map(|(k, v)| format!("{k}: {v}\r\n")).collect();
         let response = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n{}\r\n{}",
-            r.status, reason, ctype, body.len(), retry, body);
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n{}{}\r\n{}",
+            r.status, reason, ctype, body.len(), retry, extra, body);
         let _ = stream.write_all(response.as_bytes());
         });
     }
@@ -524,8 +536,89 @@ fn handle(text: &str, users_path: &Path, state: &Path, ui: bool) -> Resp {
     // GUI shell carries no data; all data APIs below require auth.
     if method == "GET" && route == "/" {
         if !ui { return resp(404, json!({"error": "ui disabled (--no-ui)", "api": "/api/openapi.json"})); }
-        return Resp { status: 200, body: json!({}),
+        return Resp { status: 200, body: json!({}), headers: Vec::new(),
             text: Some(("text/html; charset=utf-8".into(), include_str!("gui.html").into())) };
+    }
+    // --- M6 Molecule OIDC relying party (public; state/nonce protect
+    // the callback, session cookie is HttpOnly+SameSite=Lax) ---
+    if route.starts_with("/auth/oidc/") {
+        let cfg = m6::OidcConfig::from_env();
+        let qparam = |k: &str| query.split('&').find_map(|p| {
+            let (a, b) = p.split_once('=')?;
+            if a == k { Some(m6::url_decode(b)) } else { None }
+        });
+        let cookie_token = headers.get("cookie").map(|h| h.split(';')
+            .filter_map(|p| p.trim().split_once('='))
+            .find(|(k, _)| *k == m6::SESSION_COOKIE)
+            .map(|(_, v)| v.to_string()).unwrap_or_default())
+            .unwrap_or_default();
+        match (method.as_str(), route.as_str()) {
+            ("GET", "/auth/oidc/status") => return resp(200, json!({
+                "sso_configured": cfg.is_some(),
+                "client_id": cfg.as_ref().map(|c| c.client_id.clone()),
+                "login": "/auth/oidc/login",
+                "break_glass": "local token sign-in unchanged"})),
+            ("GET", "/auth/oidc/login") => {
+                let Some(cfg) = cfg else {
+                    return resp(503, json!({"error":
+                        "SSO not configured (MOLECULE_OIDC_* env unset)"}));
+                };
+                let c = match m4::open_db(state) {
+                    Ok(c) => c, Err(e) => return resp(500, json!({"error": e})) };
+                return match m6::begin_login(&c, &cfg, now_unix()) {
+                    Ok(url) => redirect(&url, None),
+                    Err(e) => { audit(state, "anonymous", "oidc-login-denied", &e);
+                                resp(503, json!({"error": e})) }
+                };
+            }
+            ("GET", "/auth/oidc/callback") => {
+                let Some(cfg) = cfg else {
+                    return resp(503, json!({"error": "SSO not configured"}));
+                };
+                if let Some(e) = qparam("error") {
+                    audit(state, "anonymous", "oidc-login-denied",
+                          &format!("issuer error {e}"));
+                    return resp(401, json!({"error": format!("issuer error: {e}")}));
+                }
+                let c = match m4::open_db(state) {
+                    Ok(c) => c, Err(e) => return resp(500, json!({"error": e})) };
+                return match m6::complete_callback(&c, &cfg,
+                        &qparam("code").unwrap_or_default(),
+                        &qparam("state").unwrap_or_default(), now_unix()) {
+                    Ok((claims, session)) => {
+                        audit(state, &claims.name, "oidc-login",
+                            &format!("sub={} role {}->{}", claims.sub,
+                                     claims.raw_role, claims.role));
+                        redirect("/", Some(m6::session_cookie_header(&cfg, &session)))
+                    }
+                    Err(e) => {
+                        audit(state, "anonymous", "oidc-login-denied", &e);
+                        let status = if e.starts_with("forbidden:") { 403 } else { 401 };
+                        resp(status, json!({"error": e}))
+                    }
+                };
+            }
+            ("GET", "/auth/oidc/logout") | ("POST", "/auth/oidc/logout") => {
+                if method == "POST"
+                    && headers.get("x-harvest-request").map(|s| s.as_str()) != Some("1") {
+                    return resp(403, json!({"error":
+                        "missing X-Harvest-Request header (CSRF defence)"}));
+                }
+                if let Ok(c) = m4::open_db(state) {
+                    if let Some((name, _, _)) =
+                        m6::session_user(&c, &cookie_token, now_unix()) {
+                        audit(state, &name, "oidc-logout", "");
+                    }
+                    m6::delete_session(&c, &cookie_token);
+                }
+                let target = cfg.as_ref()
+                    .map(|c| m6::logout_url(c, now_unix()))
+                    .unwrap_or_else(|| "/".into());
+                return redirect(&target,
+                                Some(m6::clear_cookie_header(cfg.as_ref())));
+            }
+            _ => return resp(404, json!({"error": "not found"})),
+        }
     }
     if matches!(method.as_str(), "POST" | "PUT" | "DELETE")
         && headers.get("x-harvest-request").map(|s| s.as_str()) != Some("1") {
@@ -534,9 +627,44 @@ fn handle(text: &str, users_path: &Path, state: &Path, ui: bool) -> Resp {
     let token = headers.get("authorization")
         .and_then(|a| a.strip_prefix("Bearer ")).unwrap_or("").to_string();
     let users = load_users(users_path).unwrap_or_default();
-    let user = users.iter()
+    // 1) break-glass local token (unchanged), 2) OIDC Bearer JWT,
+    // 3) OIDC session cookie. Viewer stays read-only via role_allowed.
+    let mut user = users.iter()
         .find(|u| !u.revoked && !token.is_empty() && u.token_hash == sha256_hex(token.as_bytes()))
         .cloned();
+    if user.is_none() && token.matches('.').count() == 2 {
+        if let Some(cfg) = m6::OidcConfig::from_env() {
+            match m4::open_db(state) {
+                Ok(c) => match m6::verify_bearer(&c, &cfg, &token, now_unix()) {
+                    Ok(claims) => user = Some(User { name: claims.name,
+                        role: claims.role, token_hash: String::new(),
+                        revoked: false }),
+                    Err(e) => {
+                        audit(state, "anonymous", "oidc-bearer-denied", &e);
+                        let status = if e.starts_with("forbidden:") { 403 } else { 401 };
+                        return resp(status, json!({"error": e}));
+                    }
+                },
+                Err(e) => return resp(500, json!({"error": e})),
+            }
+        }
+    }
+    if user.is_none() {
+        let cookie_token = headers.get("cookie").map(|h| h.split(';')
+            .filter_map(|p| p.trim().split_once('='))
+            .find(|(k, _)| *k == m6::SESSION_COOKIE)
+            .map(|(_, v)| v.to_string()).unwrap_or_default())
+            .unwrap_or_default();
+        if !cookie_token.is_empty() {
+            if let Ok(c) = m4::open_db(state) {
+                if let Some((name, role, _sub)) =
+                    m6::session_user(&c, &cookie_token, now_unix()) {
+                    user = Some(User { name, role, token_hash: String::new(),
+                                       revoked: false });
+                }
+            }
+        }
+    }
     let user = match user {
         Some(u) => u,
         None => {
@@ -576,6 +704,7 @@ fn handle(text: &str, users_path: &Path, state: &Path, ui: bool) -> Resp {
             "storage":"sqlite","queue_depth":m["queue_depth"],
             "breakers_open":m["breakers_open"],"db_bytes":m["db_bytes"],
             "consumer_lag_oldest_unacked_secs":m["consumer_lag_oldest_unacked_secs"],
+            "sso_configured": m6::OidcConfig::from_env().is_some(),
             "ha":"none (single binary)"}));
     }
     if m == "GET" && route == "/api/openapi.json" {
@@ -603,7 +732,7 @@ fn handle(text: &str, users_path: &Path, state: &Path, ui: bool) -> Resp {
     if m == "GET" && route == "/api/v1/metrics" {
         if !need("read") { return deny("metrics"); }
         if qparam("format").as_deref() == Some("prometheus") {
-            return Resp { status: 200, body: json!({}),
+            return Resp { status: 200, body: json!({}), headers: Vec::new(),
                 text: Some(("text/plain; version=0.0.4".into(),
                             m5::metrics_prometheus(state, now_unix()))) };
         }

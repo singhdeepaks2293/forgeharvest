@@ -49,6 +49,7 @@ pub fn open_db(state: &Path) -> Result<Connection, String> {
         if has == 0 { let _ = c.execute(ddl, []); }
     }
     let _ = crate::m5::ensure_m5_tables(&c);
+    crate::m6::ensure_tables(&c);
     for (k, v) in [("max_concurrent_global","16"),("max_concurrent_per_site","4"),
         ("max_concurrent_per_credential","4"),("queue_capacity","1000"),
         ("jitter_secs","60"),("breaker_threshold","5"),
@@ -543,6 +544,11 @@ pub const ROUTES: &[(&str, &str, &str, &str)] = &[
     ("POST","/api/v1/retention/prune","admin","retention prune (dry_run supported, audit kept) (M5)"),
     ("POST","/api/v1/backup","admin","SQLite backup to state/backups + manifest (M5)"),
     ("POST","/api/v1/recover","admin","crash recovery: running jobs -> interrupted (M5)"),
+    ("GET","/auth/oidc/status","any","SSO configured? (public, no secrets) (M6)"),
+    ("GET","/auth/oidc/login","any","Molecule OIDC login redirect: state/nonce/PKCE S256 (M6)"),
+    ("GET","/auth/oidc/callback","any","OIDC code exchange + id_token verify -> session cookie (M6)"),
+    ("GET","/auth/oidc/logout","any","clear session + issuer end-session redirect (M6)"),
+    ("POST","/auth/oidc/logout","any","clear session (CSRF header required) (M6)"),
 ];
 pub fn openapi() -> Value {
     let mut paths = serde_json::Map::new();

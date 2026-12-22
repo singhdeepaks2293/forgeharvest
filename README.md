@@ -1,13 +1,73 @@
-# ForgeHarvest (working name) — M5 scale/soak
+# ForgeHarvest (working name) — M6 Molecule SSO
 
 Separate read-only network collector. **M1 = schema + fixture +
 Populator contract + authenticated API. M2 = SSH lab EOS/IOS-XE.
 M3 = NX-OS/Junos/SR OS/SR Linux/FortiOS/PAN-OS adapters + SNMP +
 eAPI structured + parser overrides. M4 = GUI/API ops completion.
 M5 = scale/soak (bounded concurrency, backpressure, retention,
-backup/restore, crash recovery, simulated-fleet bench).**
+backup/restore, crash recovery, simulated-fleet bench).
+M6 = Molecule OIDC relying party (SSO, break-glass local kept).**
 Plan v2.1 agreed 3/3 (Muse + Qwen4-Max + ChatGPT), 2026-12-20.
 Owner: Deepak Singh. Contributor: Muse.
+
+## M6 Molecule SSO (OIDC relying party, verified vs fake issuer)
+- **Config (env only, secret never logged/stored):**
+  `MOLECULE_OIDC_ISSUER`, `MOLECULE_OIDC_CLIENT_ID=forgeharvest`,
+  `MOLECULE_OIDC_CLIENT_SECRET`, `MOLECULE_OIDC_REDIRECT_URI`
+  (e.g. `http://127.0.0.1:8790/auth/oidc/callback`). All of issuer +
+  secret + redirect URI required; unset/partial = SSO off, OIDC
+  routes 503, GUI button hidden, break-glass local token unchanged.
+- **Routes:** `GET /auth/oidc/status` (public, configured? only),
+  `GET /auth/oidc/login` (302 to issuer; state + nonce + PKCE S256,
+  scope `openid profile email`), `GET /auth/oidc/callback`
+  (single-use state, code exchange with `client_secret_post` + PKCE
+  verifier, id_token verified, session cookie, 302 `/`),
+  `GET|POST /auth/oidc/logout` (server session deleted, cookie
+  cleared, issuer `end_session_endpoint` redirect when advertised).
+  **66 routes / 54 OpenAPI paths.**
+- **id_token / Bearer verification:** discovery document (issuer must
+  match exactly) + JWKS cached 5 min, refreshed once on unknown
+  `kid` (key rotation); **ES256 only** (other algs rejected),
+  signature, `iss`, `aud` = client id (string or array; `azp`
+  checked when present), `exp`/`nbf`/`iat` with **60s skew**, `nonce`
+  on callback. API `Authorization: Bearer <JWT>` uses the same
+  verification (no nonce); viewer Bearer is read-only (existing RBAC).
+- **Role mapping:** Molecule `admin`->admin, `l3`->operator,
+  `operator`->operator, `viewer`->viewer (claim `role`, or highest
+  mapped entry of `roles`). Unmapped roles (l1/l2/…) are denied 403.
+  l3 is operator, not admin: no consumers/settings/repin/raw.
+- **Shadow user + session:** SQLite `oidc_users` keyed by `sub`
+  (name/roles only, **no password, no token**), `oidc_sessions`
+  (sha256 of cookie token at rest, 12h), cookie `fh_session`
+  HttpOnly + SameSite=Lax (+Secure when redirect URI is https).
+  Role re-applied on every login and Bearer verify — a downgrade in
+  Molecule lands on next login **and** on live sessions.
+- **Break-glass:** local users-file tokens (admin/operator/viewer/
+  consumer) work exactly as before, with or without SSO configured;
+  consumer pull/ack tokens unchanged. Auth order: local token, then
+  OIDC Bearer JWT, then session cookie. CSRF header + Origin/Host
+  defences unchanged (POST logout needs the CSRF header too).
+- **GUI:** "Login with Molecule" button appears only when
+  `/auth/oidc/status` says configured; break-glass token field kept;
+  Sign out clears the SSO session. Cookie session auto-loads.
+- Tests: cargo **50/50** (M1 13 + M2 9 + M3 11 + M4 5 + M5 8 + M6 4);
+  M6 runs the real binary against a fake ES256 issuer: callback
+  roles admin/l3/operator/viewer, downgrade incl. live session,
+  expired, wrong aud, state mismatch + replay, nonce mismatch,
+  unmapped role, Bearer viewer read-only, logout, break-glass with
+  and without SSO. E2E M4 48/48, M5 25/25 regression.
+- **Not yet real:** no live Molecule issuer tested (fake issuer only,
+  tier honest); issuer must serve discovery/JWKS/token + ES256
+  id_tokens with a `role` claim and accept `client_secret_post`.
+  Register client `forgeharvest` + the exact redirect URI in
+  Molecule before enabling. No commit/push/deploy in M6 build.
+
+### Replicate M6 (simple steps)
+1. `export PATH=$HOME/.cargo/bin:$PATH && cargo test --offline --test m6`
+2. Set the four `MOLECULE_OIDC_*` env vars (secret from vault, never
+   commit it), then `serve` as in M4 and open the GUI: the
+   "Login with Molecule" button appears; break-glass still works.
+3. API: `curl -H "Authorization: Bearer <Molecule JWT>" /api/v1/health`.
 
 ## M5 scale/soak (verified this machine, simulated fleet)
 - **Bounded concurrency:** admission control global (16) / per-site (4) /
