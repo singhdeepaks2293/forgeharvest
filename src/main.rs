@@ -25,9 +25,58 @@ struct User {
     #[serde(default)]
     revoked: bool,
 }
+
+/// Local break-glass admin identity after migration. A Molecule OIDC
+/// user named `admin` is a separate shadow user (SQLite, sub-keyed);
+/// the local token account must not share that identity, so a local
+/// `name=admin, role=admin` entry is renamed to this. The token
+/// itself (token_hash), role, and revoked flag are preserved exactly.
+const BREAKGLASS_ADMIN: &str = "breakglass-admin";
+const USERS_CONFLICT_PREFIX: &str = "users conflict:";
+
+/// Rename a local `admin`/`admin` token account to
+/// `breakglass-admin` in place. Returns true when a rename happened.
+/// Only that exact name+role pair is touched: a consumer/viewer/
+/// operator named `admin` is a different account and stays as-is.
+/// If `breakglass-admin` already exists as a different account (or
+/// there are several local `admin`/`admin` accounts), this fails
+/// loudly — accounts are never merged or dropped silently.
+fn migrate_breakglass_admin(users: &mut [User]) -> Result<bool, String> {
+    let legacy: Vec<usize> = users.iter().enumerate()
+        .filter(|(_, u)| u.name == "admin" && u.role == "admin")
+        .map(|(i, _)| i).collect();
+    if legacy.is_empty() { return Ok(false); }
+    if legacy.len() > 1 {
+        return Err(format!(
+            "{USERS_CONFLICT_PREFIX} {} local accounts named 'admin' with \
+             role 'admin'; rename all but one manually — refusing to \
+             merge or drop any account", legacy.len()));
+    }
+    if users.iter().any(|u| u.name == BREAKGLASS_ADMIN) {
+        return Err(format!(
+            "{USERS_CONFLICT_PREFIX} local 'admin' (role 'admin') cannot \
+             migrate to '{BREAKGLASS_ADMIN}': that name already exists as \
+             a different account; rename or remove one manually — \
+             refusing to merge or drop either account"));
+    }
+    users[legacy[0]].name = BREAKGLASS_ADMIN.into();
+    Ok(true)
+}
+
+/// Load the users file, applying the break-glass migration in memory
+/// on every load. The file may be a read-only secret mount that keeps
+/// serving the pre-migration `admin` entry, so the rename must not
+/// depend on having persisted it. The bool reports whether a rename
+/// happened (serve startup uses it to best-effort persist).
+fn load_users_migrated(p: &Path) -> Result<(Vec<User>, bool), String> {
+    let mut users: Vec<User> =
+        serde_json::from_str(&std::fs::read_to_string(p).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    let migrated = migrate_breakglass_admin(&mut users)?;
+    Ok((users, migrated))
+}
 fn load_users(p: &Path) -> Result<Vec<User>, String> {
-    serde_json::from_str(&std::fs::read_to_string(p).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())
+    Ok(load_users_migrated(p)?.0)
 }
 fn save_users(p: &Path, users: &[User]) -> Result<(), String> {
     std::fs::write(p, serde_json::to_string_pretty(users).unwrap()).map_err(|e| e.to_string())
@@ -416,6 +465,36 @@ fn serve(args: &[String]) -> Result<String, String> {
     // accepting work: a typo must fail loudly, never widen or silently
     // narrow the DNS-rebinding defence.
     let allowed_hosts = host_guard::AllowedHosts::from_env()?;
+    // Validate the users file before accepting work: a local
+    // `admin`/`admin` break-glass account migrates to
+    // `breakglass-admin` (token unchanged) so the Molecule OIDC
+    // `admin` shadow user stays a separate identity. Persist the
+    // rename best-effort — the file may be a read-only secret mount,
+    // in which case warn and continue: load_users re-applies the
+    // migration in memory on every load. A name conflict (a different
+    // `breakglass-admin` already exists) fails startup loudly;
+    // accounts are never merged or dropped.
+    match load_users_migrated(&users_path) {
+        Ok((users, true)) => match save_users(&users_path, &users) {
+            Ok(()) => eprintln!(
+                "forgeharvest: migrated local break-glass admin 'admin' -> \
+                 '{BREAKGLASS_ADMIN}' in {} (token unchanged; Molecule OIDC \
+                 'admin' is a separate shadow user)", users_path.display()),
+            Err(e) => eprintln!(
+                "warning: migrated local break-glass admin 'admin' -> \
+                 '{BREAKGLASS_ADMIN}' in memory but could not persist {} \
+                 ({e}); continuing — the migration is re-applied on every \
+                 load (read-only users file?)", users_path.display()),
+        },
+        Ok((_, false)) => {}
+        Err(e) if e.starts_with(USERS_CONFLICT_PREFIX) => {
+            return Err(format!("users file {}: {e}", users_path.display()));
+        }
+        Err(e) => eprintln!(
+            "warning: could not load users file {} ({e}); local token auth \
+             will deny until it is fixed (OIDC unaffected)",
+            users_path.display()),
+    }
     std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     if let Ok(c) = m4::open_db(&state) { m4::import_legacy_runs(&c, &state, &utc_now()); }
     // M5 crash recovery before accepting work
@@ -603,7 +682,7 @@ fn handle(text: &str, users_path: &Path, state: &Path, ui: bool,
                 "sso_configured": cfg.is_some(),
                 "client_id": cfg.as_ref().map(|c| c.client_id.clone()),
                 "login": "/auth/oidc/login",
-                "break_glass": "local token sign-in unchanged"})),
+                "break_glass": "local token sign-in (local admin identity: breakglass-admin)"})),
             ("GET", "/auth/oidc/login") => {
                 let Some(cfg) = cfg else {
                     return resp(503, json!({"error":
@@ -672,9 +751,24 @@ fn handle(text: &str, users_path: &Path, state: &Path, ui: bool,
     }
     let token = headers.get("authorization")
         .and_then(|a| a.strip_prefix("Bearer ")).unwrap_or("").to_string();
-    let users = load_users(users_path).unwrap_or_default();
-    // 1) break-glass local token (unchanged), 2) OIDC Bearer JWT,
-    // 3) OIDC session cookie. Viewer stays read-only via role_allowed.
+    // load_users re-applies the break-glass `admin` ->
+    // `breakglass-admin` migration in memory on every load (the file
+    // may be a read-only secret mount). A name conflict introduced
+    // after startup fails loudly here instead of silently dropping
+    // local accounts; other load errors keep the legacy behaviour
+    // (no local users, OIDC still possible).
+    let users = match load_users(users_path) {
+        Ok(users) => users,
+        Err(e) if e.starts_with(USERS_CONFLICT_PREFIX) => {
+            audit(state, "anonymous", "users-conflict", &e);
+            return resp(500, json!({"error": e}));
+        }
+        Err(_) => Vec::new(),
+    };
+    // 1) break-glass local token (identity `breakglass-admin` after
+    // migration), 2) OIDC Bearer JWT, 3) OIDC session cookie — the
+    // OIDC `admin` shadow user is separate from the local account.
+    // Viewer stays read-only via role_allowed.
     let mut user = users.iter()
         .find(|u| !u.revoked && !token.is_empty() && u.token_hash == sha256_hex(token.as_bytes()))
         .cloned();
@@ -1568,5 +1662,80 @@ fn collect_snmp_cli(args: &[String]) -> Result<String, String> {
         Ok(format!("wrote {path} tier={} transport=snmp warning=v2c-plaintext-lab-only\n", opts.tier))
     } else {
         Ok(format!("{}\n", canonical(&export)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(name: &str, role: &str, hash: &str, revoked: bool) -> User {
+        User { name: name.into(), role: role.into(),
+               token_hash: hash.into(), revoked }
+    }
+
+    #[test]
+    fn breakglass_admin_migration_renames_only_admin_admin() {
+        // admin/admin migrates, preserving token_hash/role/revoked;
+        // consumer/viewer/operator named `admin` are untouched.
+        let mut users = vec![
+            user("admin", "admin", "hash-bg", true),
+            user("admin", "consumer", "hash-consumer", false),
+            user("admin", "viewer", "hash-viewer", false),
+            user("admin", "operator", "hash-operator", false),
+            user("alice", "admin", "hash-alice", false),
+        ];
+        assert!(migrate_breakglass_admin(&mut users).unwrap());
+        assert_eq!(users[0].name, "breakglass-admin");
+        assert_eq!(users[0].role, "admin");
+        assert_eq!(users[0].token_hash, "hash-bg");
+        assert!(users[0].revoked, "revoked flag preserved");
+        for (u, role) in users[1..4].iter()
+            .zip(["consumer", "viewer", "operator"]) {
+            assert_eq!((u.name.as_str(), u.role.as_str()), ("admin", role),
+                       "non-admin-role `admin` must not be renamed");
+        }
+        assert_eq!(users[4].name, "alice");
+        // Idempotent: a second load of the migrated set is a no-op.
+        assert!(!migrate_breakglass_admin(&mut users).unwrap());
+    }
+
+    #[test]
+    fn breakglass_admin_migration_noop_without_legacy_admin() {
+        let mut users = vec![
+            user("breakglass-admin", "admin", "hash-bg", false),
+            user("admin", "viewer", "hash-viewer", false),
+        ];
+        assert!(!migrate_breakglass_admin(&mut users).unwrap());
+        assert_eq!(users[0].name, "breakglass-admin");
+        assert_eq!(users[1].name, "admin");
+    }
+
+    #[test]
+    fn breakglass_admin_conflict_fails_loudly_never_merges() {
+        // A different pre-existing breakglass-admin account: refuse,
+        // leave both accounts exactly as they were.
+        let mut users = vec![
+            user("admin", "admin", "hash-legacy", false),
+            user("breakglass-admin", "admin", "hash-other", false),
+        ];
+        let err = migrate_breakglass_admin(&mut users).unwrap_err();
+        assert!(err.starts_with(USERS_CONFLICT_PREFIX), "{err}");
+        assert!(err.contains("breakglass-admin"), "{err}");
+        assert_eq!(users.len(), 2, "no account dropped");
+        assert_eq!((users[0].name.as_str(), users[0].token_hash.as_str()),
+                   ("admin", "hash-legacy"));
+        assert_eq!((users[1].name.as_str(), users[1].token_hash.as_str()),
+                   ("breakglass-admin", "hash-other"));
+
+        // Several legacy admin/admin accounts: also refuse.
+        let mut users = vec![
+            user("admin", "admin", "hash-1", false),
+            user("admin", "admin", "hash-2", false),
+        ];
+        let err = migrate_breakglass_admin(&mut users).unwrap_err();
+        assert!(err.starts_with(USERS_CONFLICT_PREFIX), "{err}");
+        assert!(users.iter().all(|u| u.name == "admin"),
+                "nothing renamed on conflict");
     }
 }

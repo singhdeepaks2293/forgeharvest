@@ -80,17 +80,38 @@ Owner: Deepak Singh. Contributor: Muse.
   consumer pull/ack tokens unchanged. Auth order: local token, then
   OIDC Bearer JWT, then session cookie. CSRF header + Origin/Host
   defences unchanged (POST logout needs the CSRF header too).
+  **Admin collision:** a local `name=admin, role=admin` token account
+  migrates to the **`breakglass-admin`** identity (token value,
+  `token_hash`, role, and `revoked` preserved exactly; health/audit
+  show `breakglass-admin`), so a Molecule OIDC user with
+  `preferred_username=admin` stays a separate shadow `admin` with
+  role admin (callback session + Bearer JWT). The migration is
+  applied in memory on **every** users-file load, so a read-only
+  secret mount that keeps serving the pre-migration file still
+  works; serve startup additionally persists the renamed file
+  best-effort when writable, and warns + continues in-memory when
+  it is not. Only the exact `admin`+`admin` pair is renamed — a
+  consumer/viewer/operator named `admin` is untouched. If a
+  different `breakglass-admin` account already exists, startup/load
+  **fails loudly** (`users conflict: …`); accounts are never merged
+  or dropped — rename or remove one manually. Token rotate/revoke
+  by name uses `breakglass-admin` after migration.
 - **GUI:** "Login with Molecule" button appears only when
-  `/auth/oidc/status` says configured; break-glass token field kept;
-  Sign out clears the SSO session. Cookie session auto-loads.
-- Tests: cargo **62/62** (M1 13 + M2 9 + M3 11 + M4 5 + M5 8 + M6 5
-  + ForgeReplica broker 11, incl. configured lab-IP Host GUI + full
-  OIDC callback and exact-host rejection cases);
+  `/auth/oidc/status` says configured; break-glass token field kept
+  (labelled `breakglass-admin`); Sign out clears the SSO session.
+  Cookie session auto-loads.
+- Tests: cargo **67/67** (M1 13 + M2 9 + M3 11 + M4 5 + M5 8 + M6 7
+  + ForgeReplica broker 11 + binary unit 3, incl. configured lab-IP
+  Host GUI + full OIDC callback and exact-host rejection cases);
   M6 runs the real binary against a fake ES256 issuer: callback
   roles admin/l3/operator/viewer, downgrade incl. live session,
   expired, wrong aud, state mismatch + replay, nonce mismatch,
   unmapped role, Bearer viewer read-only, logout, break-glass with
-  and without SSO. E2E M4 48/48, M5 25/25 regression.
+  and without SSO, local `admin`/`admin` migrating to
+  `breakglass-admin` (persisted + in-memory on re-load, OIDC
+  `admin` shadow separate via callback/Bearer), and the
+  `breakglass-admin` conflict failing startup/load. E2E M4 48/48,
+  M5 25/25 regression.
 - **Not yet real:** no live Molecule issuer tested (fake issuer only,
   tier honest); issuer must serve discovery/JWKS/token + ES256
   id_tokens with a `role` claim and accept `client_secret_post`.

@@ -22,10 +22,10 @@ pre{white-space:pre-wrap;word-break:break-word;color:#cbd5e1}.mut{color:var(--mu
 <span id="who" class="mut"></span>
 <span style="flex:1"></span>
 <button class="act" id="sso" style="display:none" onclick="location.href='/auth/oidc/login'">Login with Molecule</button>
-<input id="token" type="password" placeholder="Break-glass token" size="26">
+<input id="token" type="password" placeholder="Break-glass token (breakglass-admin)" size="34">
 <button class="ghost" onclick="login()">Sign in</button>
 <button class="ghost" id="signout" style="display:none" onclick="signOut()">Sign out</button></header>
-<nav id="nav"></nav><main id="main"><div class="card">Login with Molecule (SSO) when configured, or sign in with a break-glass token. Every screen below is an API client — same actions exist in OpenAPI.</div></main>
+<nav id="nav"></nav><main id="main"><div class="card">Login with Molecule (SSO) when configured, or sign in with a break-glass token (local admin identity: breakglass-admin; Molecule SSO admin stays a separate admin). Every screen below is an API client — same actions exist in OpenAPI.</div></main>
 <script>
 const SCREENS=["Dashboard","Devices","Adapters","Collect","Identify","Commands","Observed","Populator","Jobs","Consumers","Settings"];
 let cur="Dashboard";

@@ -151,8 +151,8 @@ fn start_fake() -> Fake {
 }
 
 // ---------- spawn real binary ----------
-struct App { port: u16, state_dir: PathBuf, child: std::process::Child,
-             bg_value: String }
+struct App { port: u16, state_dir: PathBuf, users_path: PathBuf,
+             child: std::process::Child, bg_value: String }
 impl Drop for App {
     fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); }
 }
@@ -161,18 +161,30 @@ fn start_app(name: &str, fake: Option<&Fake>) -> App {
 }
 fn start_app_opts(name: &str, fake: Option<&Fake>,
                   allowed_hosts: Option<&str>, redirect_host: &str) -> App {
+    let bg_value = format!("break-{}-value", "glass");
+    let users = json!([
+        {"name": "bg-admin", "role": "admin",
+         "token_hash": sha256_hex(bg_value.as_bytes()), "revoked": false},
+    ]);
+    start_app_inner(name, fake, allowed_hosts, redirect_host, users, bg_value)
+}
+/// Variant with a caller-supplied users file (e.g. a legacy local
+/// `admin`/`admin` break-glass account awaiting migration).
+fn start_app_users(name: &str, fake: Option<&Fake>, users: Value,
+                   bg_value: String) -> App {
+    start_app_inner(name, fake, None, "127.0.0.1", users, bg_value)
+}
+fn start_app_inner(name: &str, fake: Option<&Fake>,
+                   allowed_hosts: Option<&str>, redirect_host: &str,
+                   users_json: Value, bg_value: String) -> App {
     let port = TcpListener::bind("127.0.0.1:0").unwrap()
         .local_addr().unwrap().port();
     let dir = std::env::temp_dir()
         .join(format!("fh-m6-{name}-{}-{port}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let bg_value = format!("break-{}-value", "glass");
     let users = dir.join("users.json");
-    std::fs::write(&users, serde_json::to_string(&json!([
-        {"name": "bg-admin", "role": "admin",
-         "token_hash": sha256_hex(bg_value.as_bytes()), "revoked": false},
-    ])).unwrap()).unwrap();
+    std::fs::write(&users, serde_json::to_string(&users_json).unwrap()).unwrap();
     let state_dir = dir.join("state");
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_forgeharvest"));
     cmd.args(["serve", "--bind", &format!("127.0.0.1:{port}"),
@@ -197,7 +209,7 @@ fn start_app_opts(name: &str, fake: Option<&Fake>,
         None => { cmd.env_remove("FORGEHARVEST_ALLOWED_HOSTS"); }
     }
     let child = cmd.spawn().unwrap();
-    let app = App { port, state_dir, child, bg_value };
+    let app = App { port, state_dir, users_path: users, child, bg_value };
     for _ in 0..100 {
         if http(&app, "GET", "/auth/oidc/status", &[], "").0 == 200 { return app; }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -273,9 +285,17 @@ fn cookie_pair(set_cookie: &str) -> String {
     set_cookie.split(';').next().unwrap_or("").trim().to_string()
 }
 fn health_role(app: &App, headers: &[(&str, &str)]) -> (u16, String) {
+    let (status, _, role) = health_user_role(app, headers);
+    (status, role)
+}
+/// Health identity: (status, `user`, `role`) as the server sees the
+/// caller — local break-glass vs OIDC shadow must stay distinct here.
+fn health_user_role(app: &App, headers: &[(&str, &str)])
+    -> (u16, String, String) {
     let (status, _, body) = http(app, "GET", "/api/v1/health", headers, "");
     let v: Value = serde_json::from_str(&body).unwrap_or(json!({}));
-    (status, v["role"].as_str().unwrap_or("").to_string())
+    (status, v["user"].as_str().unwrap_or("").to_string(),
+     v["role"].as_str().unwrap_or("").to_string())
 }
 
 #[test]
@@ -552,4 +572,159 @@ fn allowed_hosts_lab_ip_gui_and_oidc_callback() {
             http_host(&app, "GET", "/", &denied, &[], "");
         assert_eq!(status, 403, "Host {denied} must be denied: {body}");
     }
+}
+
+#[test]
+fn local_admin_migrates_to_breakglass_oidc_admin_separate() {
+    let fake = start_fake();
+    {
+        let mut st = fake.state.lock().unwrap();
+        st.name = "admin".into(); // Molecule preferred_username
+        st.sub = "molecule-admin".into();
+        st.role = "admin".into();
+    }
+    let legacy = format!("legacy-{}-value", "admin");
+    let viewer = format!("viewer-{}-value", "admin");
+    let consumer = format!("consumer-{}-value", "admin");
+    let legacy_users = json!([
+        {"name": "admin", "role": "admin",
+         "token_hash": sha256_hex(legacy.as_bytes()), "revoked": false},
+        {"name": "admin", "role": "viewer",
+         "token_hash": sha256_hex(viewer.as_bytes()), "revoked": false},
+        {"name": "admin", "role": "consumer",
+         "token_hash": sha256_hex(consumer.as_bytes()), "revoked": false},
+    ]);
+    let app = start_app_users("bg-migrate", Some(&fake),
+                              legacy_users.clone(), legacy.clone());
+
+    // Startup persisted the rename (file writable here): token_hash,
+    // role, revoked preserved; viewer/consumer `admin` untouched; no
+    // local admin/admin entry remains to collide with the OIDC admin.
+    let on_disk: Value = serde_json::from_str(
+        &std::fs::read_to_string(&app.users_path).unwrap()).unwrap();
+    let entries = on_disk.as_array().unwrap();
+    assert_eq!(entries.len(), 3, "no account dropped: {on_disk}");
+    let bg = entries.iter().find(|u| u["name"] == "breakglass-admin")
+        .expect("breakglass-admin persisted");
+    assert_eq!(bg["role"], "admin");
+    assert_eq!(bg["token_hash"], sha256_hex(legacy.as_bytes()));
+    assert_eq!(bg["revoked"], false);
+    assert!(!entries.iter().any(|u| u["name"] == "admin"
+                                 && u["role"] == "admin"),
+            "local admin/admin must be gone: {on_disk}");
+    for (role, value) in [("viewer", &viewer), ("consumer", &consumer)] {
+        let u = entries.iter()
+            .find(|u| u["name"] == "admin" && u["role"] == role)
+            .unwrap_or_else(|| panic!("{role} admin untouched: {on_disk}"));
+        assert_eq!(u["token_hash"], sha256_hex(value.as_bytes()));
+    }
+
+    // Token auth identity is breakglass-admin; the non-admin-role
+    // `admin` accounts keep their own identity.
+    let bg_auth = format!("Bearer {}", app.bg_value);
+    assert_eq!(health_user_role(&app, &[("Authorization", &bg_auth)]),
+               (200, "breakglass-admin".to_string(), "admin".to_string()));
+    let viewer_auth = format!("Bearer {viewer}");
+    assert_eq!(health_user_role(&app, &[("Authorization", &viewer_auth)]),
+               (200, "admin".to_string(), "viewer".to_string()));
+    let consumer_auth = format!("Bearer {consumer}");
+    assert_eq!(health_user_role(&app, &[("Authorization", &consumer_auth)]),
+               (200, "admin".to_string(), "consumer".to_string()));
+
+    // OIDC preferred_username=admin: callback session and Bearer JWT
+    // are the separate shadow `admin`, role admin — not breakglass.
+    let (status, set_cookie, body) = login(&app, &fake);
+    assert_eq!(status, 302, "OIDC admin callback: {body}");
+    let cookie = cookie_pair(&set_cookie);
+    assert_eq!(health_user_role(&app, &[("Cookie", &cookie)]),
+               (200, "admin".to_string(), "admin".to_string()));
+    let jwt = fake.mint("admin", 3600, "forgeharvest", "n/a");
+    let jwt_auth = format!("Bearer {jwt}");
+    assert_eq!(health_user_role(&app, &[("Authorization", &jwt_auth)]),
+               (200, "admin".to_string(), "admin".to_string()));
+    let c = m4::open_db(&app.state_dir).unwrap();
+    let shadow = m6::shadow_user(&c, "molecule-admin").expect("shadow admin");
+    assert_eq!(shadow["name"], "admin");
+    assert_eq!(shadow["role"], "admin");
+    assert!(shadow["password"].is_null());
+    drop(c);
+
+    // Read-only secret mount simulation: the file serves the
+    // pre-migration content again. load_users must re-apply the
+    // migration in memory on every load, so identities do not flip.
+    std::fs::write(&app.users_path,
+                   serde_json::to_string(&legacy_users).unwrap()).unwrap();
+    assert_eq!(health_user_role(&app, &[("Authorization", &bg_auth)]),
+               (200, "breakglass-admin".to_string(), "admin".to_string()),
+               "in-memory migration on every load");
+    assert_eq!(health_user_role(&app, &[("Cookie", &cookie)]),
+               (200, "admin".to_string(), "admin".to_string()));
+
+    // A conflict introduced after startup fails loudly at load (500),
+    // never silently merging/dropping either account.
+    std::fs::write(&app.users_path, serde_json::to_string(&json!([
+        {"name": "admin", "role": "admin",
+         "token_hash": sha256_hex(legacy.as_bytes()), "revoked": false},
+        {"name": "breakglass-admin", "role": "admin",
+         "token_hash": sha256_hex(viewer.as_bytes()), "revoked": false},
+    ])).unwrap()).unwrap();
+    let (status, _, body) = http(&app, "GET", "/api/v1/health",
+                                 &[("Authorization", &bg_auth)], "");
+    assert_eq!(status, 500, "conflict at load must fail loudly: {body}");
+    assert!(body.contains("users conflict"), "{body}");
+    assert!(body.contains("breakglass-admin"), "{body}");
+}
+
+#[test]
+fn breakglass_admin_conflict_fails_startup() {
+    // Both a legacy admin/admin and a different breakglass-admin
+    // account exist: serve must refuse to start, file untouched.
+    let dir = std::env::temp_dir().join(format!(
+        "fh-m6-bg-conflict-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let legacy = format!("legacy-{}-value", "admin");
+    let other = format!("other-{}-value", "breakglass");
+    let users_json = json!([
+        {"name": "admin", "role": "admin",
+         "token_hash": sha256_hex(legacy.as_bytes()), "revoked": false},
+        {"name": "breakglass-admin", "role": "admin",
+         "token_hash": sha256_hex(other.as_bytes()), "revoked": false},
+    ]);
+    let users = dir.join("users.json");
+    std::fs::write(&users, serde_json::to_string(&users_json).unwrap())
+        .unwrap();
+    let port = TcpListener::bind("127.0.0.1:0").unwrap()
+        .local_addr().unwrap().port();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_forgeharvest"));
+    cmd.args(["serve", "--bind", &format!("127.0.0.1:{port}"),
+              "--users", users.to_str().unwrap(),
+              "--state-dir", dir.join("state").to_str().unwrap()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    for k in ["MOLECULE_OIDC_ISSUER", "MOLECULE_OIDC_CLIENT_ID",
+              "MOLECULE_OIDC_CLIENT_SECRET", "MOLECULE_OIDC_REDIRECT_URI",
+              "FORGEHARVEST_ALLOWED_HOSTS"] {
+        cmd.env_remove(k);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let mut status = None;
+    for _ in 0..100 {
+        if let Some(s) = child.try_wait().unwrap() { status = Some(s); break; }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let Some(status) = status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("serve must fail startup on breakglass-admin conflict");
+    };
+    assert!(!status.success(), "conflict startup must exit non-zero");
+    let mut stderr = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+    assert!(stderr.contains("users conflict"), "{stderr}");
+    assert!(stderr.contains("breakglass-admin"), "{stderr}");
+    // Never merge/drop: the file is byte-for-byte the operator's.
+    let on_disk: Value = serde_json::from_str(
+        &std::fs::read_to_string(&users).unwrap()).unwrap();
+    assert_eq!(on_disk, users_json);
 }

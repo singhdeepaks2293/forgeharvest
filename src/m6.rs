@@ -7,7 +7,9 @@
 //!   MOLECULE_OIDC_REDIRECT_URI  e.g. http://127.0.0.1:8790/auth/oidc/callback
 //! Configured only when issuer + secret + redirect URI are all set; when
 //! unset the OIDC routes answer 503 and break-glass local token auth is
-//! the only path (unchanged).
+//! the only path. A local `admin`/`admin` token account migrates to
+//! the `breakglass-admin` identity (see `load_users` in main.rs) so a
+//! Molecule OIDC `admin` shadow user never collides with it.
 //!
 //! Flow: authorization-code + PKCE S256 + state + nonce. id_token and API
 //! Bearer JWTs are verified against the issuer JWKS (discovery document),
