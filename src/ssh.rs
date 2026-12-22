@@ -211,7 +211,12 @@ impl SshSession {
         let mut out: Vec<u8> = Vec::new();
         loop {
             let text = String::from_utf8_lossy(&out).replace("\r\n", "\n");
-            if Self::prompt_at_end(&text) && text.contains('\n') {
+            // Prompt may be the entire first packet with no preceding
+            // newline/banner (ForgeReplica CE smoke); accept a lone
+            // prompt token as well as prompt-after-output.
+            if Self::prompt_at_end(&text)
+                && (text.contains('\n') || text.trim().split_whitespace().count() == 1)
+            {
                 return Ok(text);
             }
             match tokio::time::timeout(timeout, channel.wait()).await {
