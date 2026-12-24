@@ -29,11 +29,19 @@ struct Fake {
 }
 impl Fake {
     fn mint(&self, role: &str, exp_offset: i64, aud: &str, nonce: &str) -> String {
+        self.mint_extra(role, exp_offset, aud, nonce, json!({}))
+    }
+    fn mint_extra(&self, role: &str, exp_offset: i64, aud: &str,
+                  nonce: &str, extra: Value) -> String {
         let now = now_unix();
         let st = self.state.lock().unwrap().clone();
-        self.sign(json!({"iss": self.issuer, "aud": aud, "sub": st.sub,
+        let mut payload = json!({"iss": self.issuer, "aud": aud, "sub": st.sub,
             "preferred_username": st.name, "role": role,
-            "iat": now, "exp": now + exp_offset, "nonce": nonce}))
+            "iat": now, "exp": now + exp_offset, "nonce": nonce});
+        if let (Some(p), Some(e)) = (payload.as_object_mut(), extra.as_object()) {
+            for (k, v) in e { p.insert(k.clone(), v.clone()); }
+        }
+        self.sign(payload)
     }
     fn sign(&self, payload: Value) -> String {
         let head = m6::b64url_encode(
@@ -335,14 +343,46 @@ fn callback_roles_downgrade_logout_shadow() {
         }
         if raw == "admin" { admin_cookie = cookie; }
     }
-    // downgrade on login: admin -> viewer; live session drops too
+    // downgrade on login: admin -> viewer; pre-downgrade live session
+    // is revoked immediately (not merely re-roled, never rides TTL)
     fake.state.lock().unwrap().role = "viewer".into();
     let (status, set_cookie, _) = login(&app, &fake);
     assert_eq!(status, 302);
     let new_cookie = cookie_pair(&set_cookie);
     assert_eq!(health_role(&app, &[("Cookie", &new_cookie)]).1, "viewer");
-    assert_eq!(health_role(&app, &[("Cookie", &admin_cookie)]).1, "viewer",
-               "existing session must be downgraded");
+    assert_eq!(health_role(&app, &[("Cookie", &admin_cookie)]).0, 401,
+               "pre-downgrade session must be revoked");
+    // Downgrade to unmapped via Bearer sync revokes live sessions too:
+    // re-login as admin, then an l1 Bearer must kill the cookie.
+    fake.state.lock().unwrap().role = "admin".into();
+    let (status, set_cookie, _) = login(&app, &fake);
+    assert_eq!(status, 302);
+    let admin2 = cookie_pair(&set_cookie);
+    assert_eq!(health_role(&app, &[("Cookie", &admin2)]),
+               (200, "admin".to_string()));
+    let jwt = fake.mint("l1", 3600, "forgeharvest", "n/a");
+    let auth = format!("Bearer {jwt}");
+    assert_eq!(health_role(&app, &[("Authorization", &auth)]).0, 403,
+               "unmapped role denied");
+    assert_eq!(health_role(&app, &[("Cookie", &admin2)]).0, 401,
+               "unmapped sync must revoke the live admin session");
+    // Disabled account sync does the same.
+    let (status, set_cookie, _) = login(&app, &fake);
+    assert_eq!(status, 302, "re-entitled login after unmapped sync");
+    let admin3 = cookie_pair(&set_cookie);
+    assert_eq!(health_role(&app, &[("Cookie", &admin3)]).1, "admin");
+    let jwt = fake.mint_extra("admin", 3600, "forgeharvest", "n/a",
+                              json!({"disabled": true}));
+    let auth = format!("Bearer {jwt}");
+    assert_eq!(health_role(&app, &[("Authorization", &auth)]).0, 403,
+               "disabled account denied");
+    assert_eq!(health_role(&app, &[("Cookie", &admin3)]).0, 401,
+               "disabled sync must revoke the live admin session");
+    // Restore viewer state for the shadow/logout assertions below.
+    fake.state.lock().unwrap().role = "viewer".into();
+    let (status, set_cookie, _) = login(&app, &fake);
+    assert_eq!(status, 302);
+    let new_cookie = cookie_pair(&set_cookie);
     // shadow user: sub-keyed, no password, mapped role stored
     let c = m4::open_db(&app.state_dir).unwrap();
     let shadow = m6::shadow_user(&c, "user-1").expect("shadow user");

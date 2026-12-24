@@ -21,15 +21,19 @@ pre{white-space:pre-wrap;word-break:break-word;color:#cbd5e1}.mut{color:var(--mu
 <span class="badge fixture">tier honest: fixture ≠ lab ≠ device-verified</span>
 <span id="who" class="mut"></span>
 <span style="flex:1"></span>
-<button class="act" id="sso" style="display:none" onclick="location.href='/auth/oidc/login'">Login with Molecule</button>
+<button class="act" id="sso" style="display:none" data-action="sso">Login with Molecule</button>
 <input id="token" type="password" placeholder="Break-glass token (breakglass-admin)" size="34">
-<button class="ghost" onclick="login()">Sign in</button>
-<button class="ghost" id="signout" style="display:none" onclick="signOut()">Sign out</button></header>
+<button class="ghost" data-action="login">Sign in</button>
+<button class="ghost" id="signout" style="display:none" data-action="signout">Sign out</button></header>
 <nav id="nav"></nav><main id="main"><div class="card">Login with Molecule (SSO) when configured, or sign in with a break-glass token (local admin identity: breakglass-admin; Molecule SSO admin stays a separate admin). Every screen below is an API client — same actions exist in OpenAPI.</div></main>
 <script>
 const SCREENS=["Dashboard","Devices","Adapters","Collect","Identify","Commands","Observed","Populator","Jobs","Consumers","Settings"];
 let cur="Dashboard";
-const tok=()=>sessionStorage.getItem("fh_token")||"";
+// Break-glass token lives in memory only, never in web storage, so
+// stored XSS or a later script cannot steal it from storage.
+// Reload = sign in again (SSO uses its HttpOnly cookie).
+let memToken="";
+const tok=()=>memToken;
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 async function api(method,path,body){
   const hdrs={"X-Harvest-Request":"1","Content-Type":"application/json"};
@@ -41,14 +45,14 @@ async function api(method,path,body){
   return j;
 }
 function nav(){document.getElementById("nav").innerHTML=SCREENS.map(s=>
- `<button class="${s===cur?'on':''}" onclick="go('${s}')">${s}</button>`).join("")}
-async function login(){const v=document.getElementById("token").value.trim();
-  if(v)sessionStorage.setItem("fh_token",v);
+ `<button class="${s===cur?'on':''}" data-action="go" data-screen="${esc(s)}">${esc(s)}</button>`).join("")}
+async function login(){const el=document.getElementById("token");const v=el.value.trim();
+  if(v){memToken=v;el.value="";}
   try{const h=await api("GET","/api/v1/health");
     document.getElementById("who").textContent=h.user+" · "+h.role+" · v"+h.version;
     document.getElementById("signout").style.display=""; go("Dashboard");
   }catch(e){show(`<p class="err">${esc(e.message)}</p>`)}}
-async function signOut(){sessionStorage.removeItem("fh_token");
+async function signOut(){memToken="";
   try{await fetch("/auth/oidc/logout",{method:"POST",headers:{"X-Harvest-Request":"1"}})}catch(e){}
   location.href="/"}
 async function ssoStatus(){try{const r=await fetch("/auth/oidc/status");const j=await r.json();
@@ -77,19 +81,19 @@ async Devices(){const d=await api("GET","/api/v1/devices");
    <input id="d_adapter" placeholder="adapter or auto" value="auto">
    <select id="d_transport"><option>fixture</option><option>ssh</option><option>snmp</option><option>rest</option></select>
    <input id="d_user" placeholder="username"><input id="d_cred" placeholder="cred_ref env:VAR">
-   <input id="d_dir" placeholder="fixture_dir"><button class="act" onclick="saveDevice()">Save device</button></div>`)},
+   <input id="d_dir" placeholder="fixture_dir"><button class="act" data-action="save-device">Save device</button></div>`)},
 async Adapters(){const d=await api("GET","/api/v1/adapters");const c=await api("GET","/api/v1/capabilities");
   show(`<div class="card"><h3>Adapters</h3>${table(d.adapters.map(a=>({id:a.id,vendor:a.vendor,os:a.os,
     commands:a.commands.length,session_init:(a.session_init||[]).join("; ")})),["id","vendor","os","commands","session_init"])}</div>
    <div class="card"><h3>Capability matrix (tier per vendor)</h3><pre>${esc(JSON.stringify(c,null,2))}</pre></div>`)},
 async Collect(){const d=await api("GET","/api/v1/devices");
   show(`<div class="card"><h3>Collect (operator/admin) — read-only catalogue only, custom commands banned</h3>
-   <select id="c_dev">${d.devices.map(x=>`<option>${esc(x.id)}</option>`).join("")}</select>
-   <button class="act" onclick="collectDev()">Collect device</button>
+   <select id="c_dev">${d.devices.map(x=>`<option value="${esc(x.id)}">${esc(x.id)}</option>`).join("")}</select>
+   <button class="act" data-action="collect-dev">Collect device</button>
    <hr><input id="c_adapter" placeholder="fixture adapter" value="arista-eos">
    <input id="c_dir" placeholder="fixture dir" value="fixtures/eos">
    <input id="c_run" placeholder="run id">
-   <button class="act" onclick="collectFixture()">Collect fixture</button>
+   <button class="act" data-action="collect-fixture">Collect fixture</button>
    <div id="c_out"></div></div>`)},
 async Identify(){const d=await api("GET","/api/v1/identify");
   show(`<div class="card"><h3>Identify / quarantine queue</h3>
@@ -97,9 +101,9 @@ async Identify(){const d=await api("GET","/api/v1/identify");
    ${d.queue.length?`<table><tr><th>id</th><th>adapter</th><th>status</th><th>trust</th><th>actions</th></tr>
    ${d.queue.map(x=>`<tr><td>${esc(x.id)}</td><td>${esc(x.adapter)}</td><td><span class="badge quarantine">${esc(x.status)}</span></td>
    <td>${esc(x.identity_trust)}</td><td>
-   <button class="ghost" onclick="identifyAct('${esc(x.id)}','confirm')">Confirm</button>
-   <button class="ghost" onclick="identifyAct('${esc(x.id)}','reject')">Reject</button>
-   <button class="ghost" onclick="repin('${esc(x.id)}')">Re-pin…</button></td></tr>`).join("")}</table>`
+   <button class="ghost" data-action="identify" data-id="${esc(x.id)}" data-act="confirm">Confirm</button>
+   <button class="ghost" data-action="identify" data-id="${esc(x.id)}" data-act="reject">Reject</button>
+   <button class="ghost" data-action="repin" data-id="${esc(x.id)}">Re-pin…</button></td></tr>`).join("")}</table>`
    :'<p class="ok">queue empty</p>'}</div>`)},
 async Commands(){const d=await api("GET","/api/v1/commands");const o=await api("GET","/api/v1/parser-overrides");
   show(`<div class="card"><h3>Commands + parsers (static catalogue)</h3>
@@ -112,39 +116,39 @@ async Observed(){const d=await api("GET","/api/v1/runs");
    ${d.runs.map(r=>`<tr><td>${esc(r.run_id)}</td><td>${esc(r.adapter)}</td>
    <td><span class="badge ${esc(r.tier)}">${esc(r.tier)}</span></td><td>${esc(r.status)}</td>
    <td>${esc(String(r.canonical_hash).slice(0,16))}…</td>
-   <td><button class="ghost" onclick="viewRun('${esc(r.run_id)}')">Observed+manifest</button></td></tr>`).join("")}</table>`
+   <td><button class="ghost" data-action="view-run" data-run-id="${esc(r.run_id)}">Observed+manifest</button></td></tr>`).join("")}</table>`
    :'<p class="mut">no runs yet — Collect first</p>'}<div id="o_out"></div></div>`)},
 async Populator(){const d=await api("GET","/api/v1/runs");const h=await api("GET","/api/v1/handoffs");
   show(`<div class="card"><h3>Populator handoff (pull model — Harvest never pushes into Populator/ForgeSoT)</h3>
-   <select id="p_run">${d.runs.map(r=>`<option>${esc(r.run_id)}</option>`).join("")}</select>
-   <button class="act" onclick="handoff()">Prepare handoff</button>
-   <button class="ghost" onclick="pullExport()">Pull export JSON</button>
+   <select id="p_run">${d.runs.map(r=>`<option value="${esc(r.run_id)}">${esc(r.run_id)}</option>`).join("")}</select>
+   <button class="act" data-action="handoff">Prepare handoff</button>
+   <button class="ghost" data-action="pull-export">Pull export JSON</button>
    <div id="p_out"></div></div>
    <div class="card"><h3>Handoffs</h3>${table(h.handoffs,["id","run_id","target","status","actor"])}</div>`)},
 async Jobs(){const j=await api("GET","/api/v1/jobs");const s=await api("GET","/api/v1/schedules");
   const dev=await api("GET","/api/v1/devices");
   show(`<div class="card"><h3>Jobs</h3>${table(j.jobs,["id","device_id","kind","status","run_id","detail","attempts"])}
-   <button class="act" onclick="tick()">Run due schedules now (tick)</button></div>
+   <button class="act" data-action="tick">Run due schedules now (tick)</button></div>
    <div class="card"><h3>Schedules — Harvest owns schedule (D5)</h3>
    ${table(s.schedules,["id","name","device_id","interval_secs","enabled","next_run_unix","last_run_unix"])}
-   <input id="s_id" placeholder="schedule id"><select id="s_dev">${dev.devices.map(x=>`<option>${esc(x.id)}</option>`).join("")}</select>
+   <input id="s_id" placeholder="schedule id"><select id="s_dev">${dev.devices.map(x=>`<option value="${esc(x.id)}">${esc(x.id)}</option>`).join("")}</select>
    <input id="s_int" placeholder="interval secs ≥60" value="3600" size="8">
-   <button class="act" onclick="saveSchedule()">Save schedule (admin)</button></div>`)},
+   <button class="act" data-action="save-schedule">Save schedule (admin)</button></div>`)},
 async Consumers(){let c;try{c=await api("GET","/api/v1/consumers")}catch(e){c={consumers:[],note:e.message}}
   const q=await api("GET","/api/v1/consumer/queue").catch(e=>({queue:[],note:e.message}));
   show(`<div class="card"><h3>Consumers (admin; token hashes never shown, values never stored)</h3>
    ${table(c.consumers||[],["name","role","revoked"])}<p class="mut">${esc(c.note||"")}</p>
    <input id="u_name" placeholder="consumer name"><input id="u_hash" placeholder="sha256(token) hex" size="40">
-   <button class="act" onclick="saveConsumer()">Create consumer</button></div>
+   <button class="act" data-action="save-consumer">Create consumer</button></div>
    <div class="card"><h3>Delivery queue — pull + ack</h3>${table(q.queue||[],["id","consumer","run_id","status"])}
-   <button class="act" onclick="pull()">Pull next</button><div id="q_out"></div></div>`)},
+   <button class="act" data-action="pull">Pull next</button><div id="q_out"></div></div>`)},
 async Settings(){const s=await api("GET","/api/v1/settings");const g=await api("GET","/api/v1/governance");
   let a={};try{a=await api("GET","/api/v1/audit")}catch(e){a={note:e.message}}
   show(`<div class="card"><h3>Settings / roles</h3><pre>${esc(JSON.stringify(s.settings,null,2))}</pre>
    <p class="mut">Roles: admin (devices/schedules/consumers/settings/repin/raw) · operator (collect/confirm) ·
    viewer (read) · consumer (pull/ack/export). Raw opt-in default is locked off (D1).</p>
    <input id="set_ret" placeholder="raw retention days 1-90" size="10">
-   <button class="act" onclick="saveSettings()">Save retention (admin)</button></div>
+   <button class="act" data-action="save-settings">Save retention (admin)</button></div>
    <div class="card"><h3>Governance</h3><pre>${esc(JSON.stringify(g,null,2))}</pre></div>
    <div class="card"><h3>Audit (admin, hash-chained)</h3><pre>${esc(JSON.stringify(a,null,2))}</pre></div>`)},
 };
@@ -161,12 +165,12 @@ async function collectFixture(){const o=document.getElementById("c_out");
     run_id:v("c_run")||undefined});
   o.innerHTML=`<p class="ok">run ${esc(r.run_id)} tier ${esc(r.tier)} hash ${esc(String(r.canonical_hash).slice(0,16))}…</p>`}
   catch(e){o.innerHTML=`<p class="err">${esc(e.message)}</p>`}}
-async function identifyAct(id,act){try{await api("POST",`/api/v1/identify/${id}/${act}`,{reason:"gui"});go("Identify")}catch(e){alert(e.message)}}
+async function identifyAct(id,act){try{await api("POST",`/api/v1/identify/${encodeURIComponent(id)}/${encodeURIComponent(act)}`,{reason:"gui"});go("Identify")}catch(e){alert(e.message)}}
 async function repin(id){const fp=prompt("New fingerprint SHA256:…");if(!fp)return;
   const reason=prompt("Reason (audited)");if(!reason)return;
   try{await api("POST","/api/v1/repin",{device_id:id,fingerprint:fp,reason});go("Identify")}catch(e){alert(e.message)}}
 async function viewRun(id){const o=document.getElementById("o_out");
-  const e=await api("GET",`/api/v1/runs/${id}/observed`);
+  const e=await api("GET",`/api/v1/runs/${encodeURIComponent(id)}/observed`);
   o.innerHTML=`<h4>${esc(id)} — tier ${esc(e.manifest.tier)} trust ${esc(e.manifest.identity_trust)}</h4>
    <pre>${esc(JSON.stringify(e,null,2))}</pre>`}
 async function handoff(){try{const r=await api("POST","/api/v1/handoff/populator",{run_id:v("p_run")});
@@ -183,10 +187,35 @@ async function saveConsumer(){try{await api("POST","/api/v1/consumers",{name:v("
 async function pull(){try{const r=await api("POST","/api/v1/consumer/pull",{});
   document.getElementById("q_out").innerHTML=r.delivery_id?
    `<p class="ok">pulled ${esc(r.delivery_id)} run ${esc(r.run_id)} tier ${esc(r.export?.manifest?.tier||"")}
-    <button class="ghost" onclick="ack('${esc(r.delivery_id)}')">Ack</button></p>`
+    <button class="ghost" data-action="ack" data-delivery-id="${esc(r.delivery_id)}">Ack</button></p>`
    :'<p class="mut">queue empty</p>'}catch(e){alert(e.message)}}
 async function ack(id){await api("POST","/api/v1/consumer/ack",{delivery_id:id});go("Consumers")}
 async function saveSettings(){try{await api("PUT","/api/v1/settings",
   {raw_retention_days:v("set_ret")});go("Settings")}catch(e){alert(e.message)}}
+// One delegated handler for every button: server data only ever
+// travels via data-* attributes (attribute-escaped by esc()), never
+// interpolated into inline JS strings.
+document.addEventListener("click",e=>{
+  const b=e.target.closest("[data-action]"); if(!b)return;
+  const a=b.dataset.action;
+  if(a==="go")go(b.dataset.screen);
+  else if(a==="sso")location.href="/auth/oidc/login";
+  else if(a==="login")login();
+  else if(a==="signout")signOut();
+  else if(a==="save-device")saveDevice();
+  else if(a==="collect-dev")collectDev();
+  else if(a==="collect-fixture")collectFixture();
+  else if(a==="identify")identifyAct(b.dataset.id,b.dataset.act);
+  else if(a==="repin")repin(b.dataset.id);
+  else if(a==="view-run")viewRun(b.dataset.runId);
+  else if(a==="handoff")handoff();
+  else if(a==="pull-export")pullExport();
+  else if(a==="tick")tick();
+  else if(a==="save-schedule")saveSchedule();
+  else if(a==="save-consumer")saveConsumer();
+  else if(a==="pull")pull();
+  else if(a==="ack")ack(b.dataset.deliveryId);
+  else if(a==="save-settings")saveSettings();
+});
 nav(); ssoStatus(); login();
 </script></body></html>

@@ -665,6 +665,10 @@ pub fn validate_export(export: &Value, source: &str) -> Result<(), String> {
     if export["manifest"]["finalized"] != json!(true) {
         return Err("export not finalized".into());
     }
+    // run_id becomes a filename in the run store: a crafted export must
+    // not smuggle a path traversal in through the manifest.
+    validate_run_id(export["manifest"]["run_id"].as_str()
+        .ok_or("run_id missing")?)?;
     let claimed = export["manifest"]["canonical_hash"].as_str().unwrap_or("");
     if claimed.is_empty() || claimed != export_hash(export) {
         return Err("canonical hash mismatch (tampered or forged)".into());
@@ -791,28 +795,93 @@ impl MockVault {
 }
 
 // ---------- Run store + audit ----------
-pub fn run_path(state: &Path, run_id: &str) -> PathBuf {
-    state.join(format!("{run_id}.export.json"))
+/// A run_id is used as a filename component in the run store, so it is
+/// restricted to a single safe component: `^[A-Za-z0-9._-]+$`, never
+/// `.`/`..`, never containing `..`, never starting with `.`/`-` (hidden
+/// tmp-file / option confusion), no separators, never absolute. Every
+/// path built from a run_id goes through here first.
+pub fn validate_run_id(run_id: &str) -> Result<(), String> {
+    let ok = !run_id.is_empty() && run_id.len() <= 128
+        && run_id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+        && !run_id.starts_with(['.', '-'])
+        && !run_id.contains("..");
+    if ok { Ok(()) } else {
+        Err(format!("invalid run_id {run_id:?}: must match ^[A-Za-z0-9._-]+$ \
+                     with no '..', separators, or leading '.'/'-'"))
+    }
 }
-pub fn finalize_run(state: &Path, export: &Value) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(state).map_err(|e| e.to_string())?;
-    let run_id = export["manifest"]["run_id"].as_str().ok_or("run_id missing")?;
-    let tmp = state.join(format!(".{run_id}.tmp"));
-    std::fs::write(&tmp, canonical(export)).map_err(|e| e.to_string())?;
-    let dest = run_path(state, run_id);
-    std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+
+/// Contained run-store path for `run_id` + suffix. Validates the id,
+/// then canonicalises the state dir (which must exist) and checks the
+/// resulting file's parent is exactly that directory — a symlinked
+/// state component or a traversal id cannot escape the store.
+fn run_store_path(state: &Path, run_id: &str, suffix: &str)
+    -> Result<PathBuf, String>
+{
+    validate_run_id(run_id)?;
+    let base = state.canonicalize()
+        .map_err(|e| format!("run store {}: {e}", state.display()))?;
+    let dest = base.join(format!("{run_id}{suffix}"));
+    if dest.parent() != Some(base.as_path()) {
+        return Err(format!("run_id {run_id:?} escapes the run store"));
+    }
     Ok(dest)
 }
-pub fn mark_interrupted(state: &Path, run_id: &str) -> Result<(), String> {
+pub fn run_path(state: &Path, run_id: &str) -> Result<PathBuf, String> {
+    run_store_path(state, run_id, ".export.json")
+}
+
+/// Write `contents` to a contained run-store file via a tmp file +
+/// rename. The tmp file is created with O_EXCL after removing any
+/// pre-planted entry (a symlink there is unlinked, never followed),
+/// and rename replaces the destination link itself rather than
+/// writing through a symlinked destination.
+fn write_run_store(state: &Path, run_id: &str, suffix: &str, contents: &str)
+    -> Result<PathBuf, String>
+{
     std::fs::create_dir_all(state).map_err(|e| e.to_string())?;
-    std::fs::write(
-        state.join(format!("{run_id}.state.json")),
-        canonical(&json!({"run_id": run_id, "status": "interrupted", "finalized": false})),
-    )
-    .map_err(|e| e.to_string())
+    let dest = run_store_path(state, run_id, suffix)?;
+    let tmp = dest.with_file_name(format!(".{run_id}{suffix}.tmp"));
+    let _ = std::fs::remove_file(&tmp);
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true)
+            .open(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(contents.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+    // Post-rename containment: the file now in the store must resolve
+    // inside the canonical state dir.
+    let base = state.canonicalize().map_err(|e| e.to_string())?;
+    let real = dest.canonicalize().map_err(|e| e.to_string())?;
+    if real.parent() != Some(base.as_path()) {
+        let _ = std::fs::remove_file(&dest);
+        return Err(format!("run_id {run_id:?} escapes the run store"));
+    }
+    Ok(dest)
+}
+pub fn finalize_run(state: &Path, export: &Value) -> Result<PathBuf, String> {
+    let run_id = export["manifest"]["run_id"].as_str().ok_or("run_id missing")?;
+    validate_run_id(run_id)?;
+    write_run_store(state, run_id, ".export.json", &canonical(export))
+}
+pub fn mark_interrupted(state: &Path, run_id: &str) -> Result<(), String> {
+    validate_run_id(run_id)?;
+    write_run_store(state, run_id, ".state.json",
+        &canonical(&json!({"run_id": run_id, "status": "interrupted",
+                           "finalized": false})))?;
+    Ok(())
 }
 pub fn load_finalized(state: &Path, run_id: &str) -> Result<Value, String> {
-    let p = run_path(state, run_id);
+    let p = run_path(state, run_id)
+        .map_err(|_| format!("run {run_id} not finalized / not pullable"))?;
+    // A pre-planted symlink in the store must not turn a pull into an
+    // arbitrary file read: the resolved file stays inside the store.
+    if let (Ok(base), Ok(real)) = (state.canonicalize(), p.canonicalize()) {
+        if real.parent() != Some(base.as_path()) {
+            return Err(format!("run {run_id} not finalized / not pullable"));
+        }
+    }
     let text = std::fs::read_to_string(&p)
         .map_err(|_| format!("run {run_id} not finalized / not pullable"))?;
     let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;

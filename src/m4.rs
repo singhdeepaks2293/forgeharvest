@@ -157,6 +157,7 @@ pub fn set_device_status(c: &Connection, id: &str, status: &str, trust: Option<&
 pub fn record_run(c: &Connection, device_id: &str, export: &Value, now: &str) -> Result<(), String> {
     let m = &export["manifest"];
     let run_id = m["run_id"].as_str().ok_or("run_id missing")?;
+    validate_run_id(run_id)?;
     c.execute("INSERT OR REPLACE INTO runs VALUES(?1,?2,?3,?4,'finalized',?5,?6,?7)",
         params![run_id, device_id, m["adapter"].as_str().unwrap_or(""),
             m["tier"].as_str().unwrap_or("fixture"), m["canonical_hash"].as_str().unwrap_or(""),
@@ -434,6 +435,7 @@ fn raw_key(state: &Path) -> Result<[u8; 32], String> {
 }
 pub fn store_raw(c: &Connection, state: &Path, run_id: &str, raw_text: &str,
                  retention_days: i64, now: &str, now_unix: i64) -> Result<Value, String> {
+    validate_run_id(run_id)?;
     if get_observed(c, run_id)?.is_none() { return Err(format!("no such run {run_id}")); }
     let (redacted, n) = redact(&sanitize(raw_text)?);
     let key = raw_key(state)?;

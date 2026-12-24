@@ -81,6 +81,16 @@ fn load_users(p: &Path) -> Result<Vec<User>, String> {
 fn save_users(p: &Path, users: &[User]) -> Result<(), String> {
     std::fs::write(p, serde_json::to_string_pretty(users).unwrap()).map_err(|e| e.to_string())
 }
+/// Persist a consumer/token change or fail honestly: a save failure
+/// (read-only secret mount, full disk, ...) must never be reported as
+/// a successful create/rotate/revoke — the old token would silently
+/// keep working while the admin believes it was revoked/rotated.
+fn persist_users(p: &Path, users: &[User], what: &str) -> Result<(), Resp> {
+    save_users(p, users).map_err(|e| resp(500, json!({
+        "error": format!("{what} NOT persisted (users file {}): {e}; \
+                          no change took effect", p.display()),
+        "persisted": false})))
+}
 
 fn run(args: &[String]) -> Result<String, String> {
     match args.get(1).map(|s| s.as_str()) {
@@ -94,6 +104,7 @@ fn run(args: &[String]) -> Result<String, String> {
                     .unwrap_or_else(|| "2026-12-20T00:00:00Z".into()),
                 raw_opt_in: args.iter().any(|a| a == "--raw-opt-in"),
             };
+            validate_run_id(&opts.run_id)?;
             let adapter_id = req(args, "--adapter")?;
             let dir = req(args, "--dir")?;
             let parser_override = match arg(args, "--override") {
@@ -132,6 +143,7 @@ fn run(args: &[String]) -> Result<String, String> {
             }
         }
         Some("export") => {
+            validate_run_id(&req(args, "--run-id")?)?;
             let state = req(args, "--state-dir")?;
             let v = load_finalized(Path::new(&state), &req(args, "--run-id")?)?;
             Ok(format!("{}\n", canonical(&v)))
@@ -151,6 +163,7 @@ fn run(args: &[String]) -> Result<String, String> {
                 collected_at: arg(args, "--collected-at").unwrap_or_else(|| "2026-12-20T00:00:00Z".into()),
                 raw_opt_in: false,
             };
+            validate_run_id(&opts.run_id)?;
             let export = m3::collect_eapi_fixture(Path::new(&req(args, "--dir")?), &opts)?;
             validate_export(&export, "api")?;
             if let Some(path) = arg(args, "--out") {
@@ -269,15 +282,20 @@ fn collect_cred_ref(device: &Value, body: &Value) -> String {
         None => String::new(),
     }
 }
-/// Non-secret ForgeReplica config may ride the collect body; the adapter
-/// token never does (serve-process env only).
-fn push_forgereplica_args(a: &mut Vec<String>, body: &Value) {
-    if let Some(api) = body["forgereplica_api"].as_str().filter(|s| !s.is_empty()) {
-        a.push("--forgereplica-api".into()); a.push(api.into());
+/// The ForgeReplica broker base URL and identity are pinned to the
+/// serve process env/config (FORGEREPLICA_API / FORGEREPLICA_IDENTITY).
+/// An operator collect request must never redirect the adapter token
+/// to an attacker HTTPS endpoint or a loopback SSRF target, so the
+/// override fields are rejected outright (not silently honoured).
+fn reject_forgereplica_override(body: &Value) -> Result<(), String> {
+    for field in ["forgereplica_api", "forgereplica_identity"] {
+        if body.get(field).map(|v| !v.is_null()).unwrap_or(false) {
+            return Err(format!(
+                "{field} override rejected: ForgeReplica API/identity are \
+                 pinned to server env/config, not per-request"));
+        }
     }
-    if let Some(id) = body["forgereplica_identity"].as_str().filter(|s| !s.is_empty()) {
-        a.push("--forgereplica-identity".into()); a.push(id.into());
-    }
+    Ok(())
 }
 
 /// Metadata-only broker smoke: lease + redeem, report device/operation/
@@ -298,6 +316,10 @@ fn broker_check(args: &[String]) -> Result<String, String> {
 
 /// Execute one collect (fixture dir, device fixture/ssh/snmp). Job + run in SQLite.
 fn execute_collect(state: &Path, body: &Value, actor: &str, kind: &str) -> Result<Value, (u16, String)> {
+    reject_forgereplica_override(body).map_err(|e| (400, e))?;
+    if let Some(r) = body["run_id"].as_str() {
+        validate_run_id(r).map_err(|e| (400, e))?;
+    }
     let c = m4::open_db(state).map_err(|e| (500, e))?;
     let device_id = body["device_id"].as_str().unwrap_or("").to_string();
     let device = if device_id.is_empty() { None } else {
@@ -367,20 +389,18 @@ fn execute_collect(state: &Path, body: &Value, actor: &str, kind: &str) -> Resul
                     "--cred-ref".into(), cred,
                     "--state-dir".into(), state.to_string_lossy().into(),
                     "--run-id".into(), run_id.clone()];
-                push_forgereplica_args(&mut a, body);
                 if body["raw_opt_in"].as_bool().unwrap_or(false) { a.push("--raw-opt-in".into()); }
                 collect_ssh(&a)?;
                 load_finalized(state, &run_id)
             }
             "snmp" => {
                 let d = device.as_ref().unwrap();
-                let mut a: Vec<String> = vec!["forgeharvest".into(), "collect-snmp".into(),
+                let a: Vec<String> = vec!["forgeharvest".into(), "collect-snmp".into(),
                     "--host".into(), d["host"].as_str().unwrap_or("").into(),
                     "--port".into(), d["port"].as_i64().unwrap_or(161).to_string(),
                     "--cred-ref".into(), collect_cred_ref(d, body),
                     "--state-dir".into(), state.to_string_lossy().into(),
                     "--run-id".into(), run_id.clone(), "--tier".into(), "lab".into()];
-                push_forgereplica_args(&mut a, body);
                 collect_snmp_cli(&a)?;
                 load_finalized(state, &run_id)
             }
@@ -520,6 +540,16 @@ fn serve(args: &[String]) -> Result<String, String> {
                                 v["job"]["id"].as_str().unwrap_or("job"), now_unix()));
                         }
                         match execute_collect(&st, &body, "worker", "queued") {
+                            Err((400, e)) => {
+                                // e.g. queued body carrying a rejected
+                                // forgereplica override / bad run_id:
+                                // fail the job, never leave it running.
+                                if let Ok(c) = m4::open_db(&st) {
+                                    let _ = m4::update_job(&c,
+                                        v["job"]["id"].as_str().unwrap_or(""),
+                                        "failed", "", &e, &utc_now());
+                                }
+                            }
                             Err((429, _)) | Err((409, _)) => {
                                 // backpressure/single-flight: requeue, retry later
                                 if let Ok(c) = m4::open_db(&st) {
@@ -1147,6 +1177,12 @@ fn handle(text: &str, users_path: &Path, state: &Path, ui: bool,
         if m == "POST" {
             if !need("collect") { return deny("job-create"); }
             if body_json["async"].as_bool().unwrap_or(false) {
+                if let Err(e) = reject_forgereplica_override(&body_json) {
+                    return err(400, e);
+                }
+                if let Some(r) = body_json["run_id"].as_str() {
+                    if let Err(e) = validate_run_id(r) { return err(400, e); }
+                }
                 // M5 async enqueue: worker pool executes, bounded by admission;
                 // queue full -> 429 backpressure with Retry-After
                 let limits = m5::limits(&c);
@@ -1286,7 +1322,10 @@ fn handle(text: &str, users_path: &Path, state: &Path, ui: bool,
             }
             users.push(User { name: name.into(), role: "consumer".into(),
                 token_hash: hash.into(), revoked: false });
-            let _ = save_users(users_path, &users);
+            if let Err(r) = persist_users(users_path, &users, "consumer create") {
+                audit(state, &user.name, "consumer-create-failed", name);
+                return r;
+            }
             audit(state, &user.name, "consumer-create", name);
             return resp(201, json!({"consumer": name, "role": "consumer"}));
         }
@@ -1308,7 +1347,11 @@ fn handle(text: &str, users_path: &Path, state: &Path, ui: bool,
             "revoke" => u.revoked = true,
             _ => return err(404, "rotate|revoke".into()),
         }
-        let _ = save_users(users_path, &users);
+        if let Err(r) = persist_users(users_path, &users,
+                                      &format!("consumer {act}")) {
+            audit(state, &user.name, &format!("consumer-{act}-failed"), name);
+            return r;
+        }
         audit(state, &user.name, &format!("consumer-{act}"), name);
         return resp(200, json!({"consumer": name, "action": act}));
     }
@@ -1324,8 +1367,13 @@ fn handle(text: &str, users_path: &Path, state: &Path, ui: bool,
             if hash.len() != 64 { return err(400, "new_token_hash invalid".into()); }
             u.token_hash = hash.into(); u.revoked = false;
         } else { u.revoked = true; }
-        let _ = save_users(users_path, &users);
-        audit(state, &user.name, if route.ends_with("rotate") { "token-rotate" } else { "token-revoke" }, name);
+        let act = if route.ends_with("rotate") { "rotate" } else { "revoke" };
+        if let Err(r) = persist_users(users_path, &users,
+                                      &format!("token {act}")) {
+            audit(state, &user.name, &format!("token-{act}-failed"), name);
+            return r;
+        }
+        audit(state, &user.name, &format!("token-{act}"), name);
         return resp(200, json!({"user": name}));
     }
     // --- settings / audit / raw ---
@@ -1434,6 +1482,7 @@ fn collect_ssh(args: &[String]) -> Result<String, String> {
     let state = PathBuf::from(req(args, "--state-dir")?);
     std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     let run_id = arg(args, "--run-id").unwrap_or_else(|| format!("run-ssh-{}", now_unix()));
+    validate_run_id(&run_id)?;
     let timeout = std::time::Duration::from_secs(
         arg(args, "--timeout-secs").and_then(|v| v.parse().ok()).unwrap_or(15));
     let profiles: Vec<String> = arg(args, "--profiles")
@@ -1649,6 +1698,7 @@ fn collect_snmp_cli(args: &[String]) -> Result<String, String> {
         identity_trust: "unverified-tofu".into(), provisional: true,
         cred_ref, mgmt_ip: host.clone(), parser_override: None,
     };
+    validate_run_id(&opts.run_id)?;
     if !["fixture", "lab"].contains(&opts.tier.as_str()) {
         return Err("snmp tier must be fixture (fake harness) or lab (real agent)".into());
     }
@@ -1698,6 +1748,43 @@ mod tests {
         assert_eq!(users[4].name, "alice");
         // Idempotent: a second load of the migrated set is a no-op.
         assert!(!migrate_breakglass_admin(&mut users).unwrap());
+    }
+
+    #[test]
+    fn persist_users_failure_is_honest_500_never_success() {
+        // Save target is a directory: write must fail and be reported
+        // as NOT persisted (revoke/rotate must not claim success while
+        // the old token keeps working).
+        let dir = std::env::temp_dir().join(format!(
+            "fh-persist-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let users = vec![user("consumer1", "consumer", "hash", true)];
+        let r = persist_users(&dir, &users, "consumer revoke")
+            .err().expect("save to a directory must fail");
+        assert_eq!(r.status, 500);
+        assert_eq!(r.body["persisted"], json!(false));
+        assert!(r.body["error"].as_str().unwrap()
+            .contains("NOT persisted"), "{}", r.body);
+        // Success path still persists.
+        let file = dir.join("users.json");
+        assert!(persist_users(&file, &users, "consumer revoke").is_ok());
+        assert!(std::fs::read_to_string(&file).unwrap()
+            .contains("consumer1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forgereplica_override_in_request_rejected() {
+        assert!(reject_forgereplica_override(&json!({})).is_ok());
+        assert!(reject_forgereplica_override(
+            &json!({"forgereplica_api": null})).is_ok());
+        for body in [json!({"forgereplica_api": "https://attacker.example"}),
+                     json!({"forgereplica_api": "http://127.0.0.1:2379"}),
+                     json!({"forgereplica_identity": "other"})] {
+            let e = reject_forgereplica_override(&body).unwrap_err();
+            assert!(e.contains("pinned to server env/config"), "{e}");
+        }
     }
 
     #[test]

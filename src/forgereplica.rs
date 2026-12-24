@@ -43,10 +43,16 @@ impl std::fmt::Debug for BrokerConfig {
 }
 
 impl BrokerConfig {
-    /// Config from env, with optional CLI overrides for the non-secret
-    /// parts. The adapter token is env-only (`FORGEREPLICA_ADAPTER_TOKEN`,
-    /// falling back to `FORGEREPLICA_TOKEN`) so it never appears in argv.
-    /// Missing API/token fails closed; there is no default lab target.
+    /// Config from env, with optional *local CLI* overrides for the
+    /// non-secret parts (the shell operator who can pass argv already
+    /// controls the env token). A collect *request body* can never
+    /// override the API base URL or identity: main.rs rejects
+    /// `forgereplica_api`/`forgereplica_identity` in operator requests,
+    /// so the adapter token only ever goes to the env/configured
+    /// endpoint. The adapter token is env-only
+    /// (`FORGEREPLICA_ADAPTER_TOKEN`, falling back to
+    /// `FORGEREPLICA_TOKEN`) so it never appears in argv. Missing
+    /// API/token fails closed; there is no default lab target.
     pub fn from_env(api_override: Option<&str>, identity_override: Option<&str>)
         -> Result<Self, String>
     {
@@ -78,27 +84,104 @@ impl BrokerConfig {
     }
 }
 
-/// Bearer token must not cross the wire in clear: https anywhere, or
-/// plain http only to loopback (the co-located lab shape; the redeem
-/// socket is local-only anyway). No userinfo/query/fragment.
+/// Bearer token must not cross the wire in clear, and must never be
+/// sent to a metadata/link-local endpoint even over https: https
+/// anywhere else, or plain http only to loopback (the co-located lab
+/// shape; the redeem socket is local-only anyway). Loopback is only
+/// reachable when it is the explicitly env/CLI-configured base URL —
+/// operator requests cannot set the base URL at all (see from_env).
+/// No userinfo/query/fragment, no percent-encoded or non-canonical
+/// numeric hosts (`0x7f000001`, `2130706433`, `0177.0.0.1`, `127.1`
+/// are rejected rather than reinterpreted by the resolver).
+/// A configured *hostname* is trusted config; literal metadata and
+/// link-local addresses are refused here (DNS rebinding of a trusted
+/// hostname is out of scope — pin an IP or a name you control).
 fn validate_api(api: &str) -> Result<String, String> {
+    use std::net::IpAddr;
     let api = api.trim().trim_end_matches('/');
     let (scheme, rest) = api.split_once("://")
         .ok_or("forgereplica: FORGEREPLICA_API must be http(s)://host[:port]")?;
-    if rest.contains(['@', '?', '#']) || rest.is_empty() {
-        return Err("forgereplica: FORGEREPLICA_API must not carry userinfo/query/fragment".into());
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("forgereplica: FORGEREPLICA_API scheme must be http or https".into());
     }
-    let host = rest.split('/').next().unwrap_or("");
-    let host = host.strip_prefix('[')
-        .and_then(|h| h.split(']').next())
-        .unwrap_or_else(|| host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host));
-    let loopback = matches!(host, "127.0.0.1" | "localhost" | "::1")
-        || host.starts_with("127.");
-    match scheme {
-        "https" => Ok(api.to_string()),
-        "http" if loopback => Ok(api.to_string()),
-        "http" => Err("forgereplica: http API only to loopback (bearer token); use https or a tunnel, fail closed".into()),
-        _ => Err("forgereplica: FORGEREPLICA_API scheme must be http or https".into()),
+    if rest.contains(['@', '?', '#', '\\', '%'])
+        || rest.chars().any(|c| c.is_control() || c.is_whitespace())
+        || rest.is_empty()
+    {
+        return Err("forgereplica: FORGEREPLICA_API must not carry userinfo/query/fragment/escapes".into());
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    // Split host[:port], bracketed IPv6 aware; validate the port.
+    let host: &str = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (h, tail) = bracketed.split_once(']')
+            .ok_or("forgereplica: FORGEREPLICA_API bad IPv6 host")?;
+        if !tail.is_empty() {
+            let port = tail.strip_prefix(':')
+                .ok_or("forgereplica: FORGEREPLICA_API bad authority")?;
+            port.parse::<u16>().ok().filter(|p| *p > 0)
+                .ok_or("forgereplica: FORGEREPLICA_API bad port")?;
+        }
+        h
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, port)) => {
+                port.parse::<u16>().ok().filter(|p| *p > 0)
+                    .ok_or("forgereplica: FORGEREPLICA_API bad port")?;
+                h
+            }
+            None => authority,
+        }
+    };
+    if host.is_empty() {
+        return Err("forgereplica: FORGEREPLICA_API host empty".into());
+    }
+    let host_lc = host.to_ascii_lowercase();
+    let host_norm = host_lc.trim_end_matches('.');
+    // Cloud metadata names/IPs are never a ForgeReplica.
+    if matches!(host_norm, "metadata.google.internal" | "metadata") {
+        return Err("forgereplica: metadata endpoint refused, fail closed".into());
+    }
+    // Numeric-looking hosts must be canonical dotted-quad / IPv6:
+    // reject inet_aton spellings the resolver might reinterpret.
+    let numericish = host_norm.chars().all(|c| c.is_ascii_digit() || c == '.')
+        || host_norm.starts_with("0x");
+    let ip: Option<IpAddr> = match host_norm.parse::<IpAddr>() {
+        Ok(ip) => {
+            if let IpAddr::V4(v4) = ip {
+                let canonical = v4.to_string();
+                if host_norm != canonical {
+                    return Err("forgereplica: non-canonical IPv4 host refused, fail closed".into());
+                }
+            }
+            Some(ip)
+        }
+        Err(_) if numericish || host_norm.contains(':') => {
+            return Err("forgereplica: non-canonical numeric host refused, fail closed".into());
+        }
+        Err(_) => None,
+    };
+    let loopback = match ip {
+        Some(ip) => ip.is_loopback(),
+        None => host_norm == "localhost" || host_norm.ends_with(".localhost"),
+    };
+    if let Some(ip) = ip {
+        let metadata = matches!(ip.to_string().as_str(),
+            "169.254.169.254" | "169.254.170.2" | "100.100.100.200"
+            | "fd00:ec2::254");
+        if metadata || ip.is_unspecified() || ip.is_multicast()
+            || match ip {
+                IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
+                IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+            }
+        {
+            return Err("forgereplica: metadata/link-local API endpoint refused, fail closed".into());
+        }
+    }
+    match scheme.as_str() {
+        "https" => Ok(format!("{scheme}://{rest}")),
+        "http" if loopback => Ok(format!("{scheme}://{rest}")),
+        _ => Err("forgereplica: http API only to loopback (bearer token); use https or a tunnel, fail closed".into()),
     }
 }
 

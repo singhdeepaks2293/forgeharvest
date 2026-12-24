@@ -18,8 +18,14 @@
 //! entry of `roles` array) maps admin->admin, l3->operator,
 //! operator->operator, viewer->viewer; anything else is denied (403).
 //! Shadow users (sub-keyed, no password/token) + server-side sessions
-//! live in SQLite; role is re-applied on every login/Bearer verify, so a
-//! downgrade in Molecule takes effect on next login and on live sessions.
+//! live in SQLite; role is re-applied on every login/Bearer verify. A
+//! privilege *downgrade* revokes all live sessions for the subject
+//! immediately (the fresh login that detected it mints a new session
+//! at the lower role), and a sync that finds the subject unmapped or
+//! disabled revokes live sessions and marks the shadow disabled — a
+//! stale admin session never survives its 12h TTL after Molecule has
+//! taken the role away. Session use also re-checks the shadow row:
+//! disabled, unmapped, or role-mismatched sessions are deleted.
 use crate::*;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -87,10 +93,25 @@ pub fn map_role(raw: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+/// Prefix for "signature valid but subject no longer entitled"
+/// (unmapped role / disabled account). Callers that have a DB handle
+/// must revoke the subject's live sessions when they see this —
+/// see `verify_jwt_sync`.
+pub const UNENTITLED_PREFIX: &str = "forbidden: unentitled:";
+fn claims_disabled(p: &Value) -> bool {
+    p["disabled"].as_bool() == Some(true)
+        || p["enabled"].as_bool() == Some(false)
+        || p["active"].as_bool() == Some(false)
+        || matches!(p["status"].as_str(),
+                    Some("disabled" | "inactive" | "suspended"))
+}
 fn role_from_claims(p: &Value) -> Result<(String, &'static str), String> {
+    if claims_disabled(p) {
+        return Err(format!("{UNENTITLED_PREFIX} account disabled"));
+    }
     if let Some(r) = p["role"].as_str() {
         return map_role(r).map(|m| (r.to_string(), m))
-            .ok_or_else(|| format!("forbidden: role {r} not mapped for ForgeHarvest"));
+            .ok_or_else(|| format!("{UNENTITLED_PREFIX} role {r} not mapped for ForgeHarvest"));
     }
     if let Some(arr) = p["roles"].as_array() {
         // highest mapped privilege wins
@@ -99,9 +120,9 @@ fn role_from_claims(p: &Value) -> Result<(String, &'static str), String> {
                 return Ok((want.into(), map_role(want).unwrap()));
             }
         }
-        return Err("forbidden: no mapped role in roles claim".into());
+        return Err(format!("{UNENTITLED_PREFIX} no mapped role in roles claim"));
     }
-    Err("forbidden: id_token has no role claim".into())
+    Err(format!("{UNENTITLED_PREFIX} id_token has no role claim"))
 }
 
 // ---------- small encoders (no extra deps) ----------
@@ -268,6 +289,37 @@ fn jwk_point(jwks: &Value, kid: Option<&str>) -> Option<Vec<u8>> {
 /// nonce when `expected_nonce` is given (callback). Role must map.
 pub fn verify_jwt(cfg: &OidcConfig, token: &str,
                   expected_nonce: Option<&str>, now: i64) -> Result<Claims, String> {
+    verify_jwt_inner(cfg, token, expected_nonce, now).map_err(|(e, _)| e)
+}
+
+/// Verify + entitlement sync: on an unentitled subject (unmapped role
+/// / disabled account, signature otherwise valid) the subject's live
+/// sessions are revoked and the shadow marked disabled *before* the
+/// error returns, so a Molecule downgrade to unmapped/disabled lands
+/// immediately instead of at the 12h session expiry.
+pub fn verify_jwt_sync(c: &Connection, cfg: &OidcConfig, token: &str,
+                       expected_nonce: Option<&str>, now: i64)
+    -> Result<Claims, String>
+{
+    match verify_jwt_inner(cfg, token, expected_nonce, now) {
+        Ok(claims) => Ok(claims),
+        Err((e, Some((sub, name)))) if e.starts_with(UNENTITLED_PREFIX) => {
+            revoke_subject(c, &sub, &name, now);
+            Err(e)
+        }
+        Err((e, _)) => Err(e),
+    }
+}
+
+/// Inner verify: failures after signature/iss/aud/exp/nonce checks
+/// carry the verified (sub, name) so unentitled subjects can be
+/// revoked; earlier failures carry None (identity not established).
+fn verify_jwt_inner(cfg: &OidcConfig, token: &str,
+                    expected_nonce: Option<&str>, now: i64)
+    -> Result<Claims, (String, Option<(String, String)>)>
+{
+    let mut identity: Option<(String, String)> = None;
+    let result = (|| -> Result<Claims, String> {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 { return Err("malformed JWT".into()); }
     let header: Value = serde_json::from_slice(&b64url_decode(parts[0])?)
@@ -320,12 +372,18 @@ pub fn verify_jwt(cfg: &OidcConfig, token: &str,
     }
     let sub = p["sub"].as_str().filter(|s| !s.is_empty())
         .ok_or("JWT sub missing")?.to_string();
-    let (raw_role, role) = role_from_claims(&p)?;
     let name = ["preferred_username", "name", "email"].iter()
         .find_map(|k| p[*k].as_str().filter(|s| !s.is_empty()))
         .unwrap_or(&sub).chars()
         .filter(|c| !c.is_control()).take(128).collect::<String>();
+    // Identity is established (signature/iss/aud/exp/nonce passed):
+    // an entitlement failure from here must be able to revoke this
+    // subject's live sessions.
+    identity = Some((sub.clone(), name.clone()));
+    let (raw_role, role) = role_from_claims(&p)?;
     Ok(Claims { sub, name, raw_role, role: role.into() })
+    })();
+    result.map_err(|e| (e, identity))
 }
 
 // ---------- shadow users + sessions (SQLite) ----------
@@ -333,33 +391,79 @@ pub fn ensure_tables(c: &Connection) {
     let _ = c.execute_batch(
         "CREATE TABLE IF NOT EXISTS oidc_users(sub TEXT PRIMARY KEY,name TEXT,
            raw_role TEXT,role TEXT,created_unix INTEGER,updated_unix INTEGER,
-           last_login_unix INTEGER);
+           last_login_unix INTEGER,disabled INTEGER DEFAULT 0);
          CREATE TABLE IF NOT EXISTS oidc_sessions(token_hash TEXT PRIMARY KEY,
            sub TEXT,name TEXT,role TEXT,created_unix INTEGER,expires_unix INTEGER);
          CREATE TABLE IF NOT EXISTS oidc_pending(state_hash TEXT PRIMARY KEY,
            nonce TEXT,code_verifier TEXT,created_unix INTEGER,expires_unix INTEGER);");
+    // Pre-existing DBs: add the disabled flag (ignore "duplicate column").
+    let _ = c.execute(
+        "ALTER TABLE oidc_users ADD COLUMN disabled INTEGER DEFAULT 0", []);
+}
+fn role_rank(role: &str) -> i64 {
+    match role { "admin" => 3, "operator" => 2, "viewer" => 1, _ => 0 }
+}
+/// Delete every live session for a subject. Returns rows removed.
+pub fn revoke_sessions(c: &Connection, sub: &str) -> usize {
+    ensure_tables(c);
+    c.execute("DELETE FROM oidc_sessions WHERE sub=?1", params![sub])
+        .unwrap_or(0)
+}
+/// Subject is no longer entitled (unmapped role / disabled): revoke
+/// live sessions immediately and mark the shadow disabled so session
+/// use and future syncs see it. A later entitled login clears the
+/// flag via upsert_shadow.
+pub fn revoke_subject(c: &Connection, sub: &str, name: &str, now: i64) {
+    ensure_tables(c);
+    revoke_sessions(c, sub);
+    let _ = c.execute(
+        "INSERT INTO oidc_users(sub,name,raw_role,role,created_unix,
+           updated_unix,last_login_unix,disabled)
+         VALUES(?1,?2,'','',?3,?3,0,1)
+         ON CONFLICT(sub) DO UPDATE SET disabled=1,updated_unix=?3",
+        params![sub, name, now]);
 }
 
 /// Create/refresh the shadow user (no password, no token) and re-apply
-/// the mapped role everywhere: a downgrade in Molecule lands on the next
-/// login and on already-live sessions for that sub.
+/// the mapped role. A privilege downgrade (or re-entitlement after a
+/// disabled period at a lower role) revokes all live sessions for the
+/// sub immediately — the login/Bearer sync that detected it proceeds
+/// at the new role, but no pre-downgrade session survives. Same-role
+/// and upgrade syncs refresh live session name/role in place.
 pub fn upsert_shadow(c: &Connection, claims: &Claims, now: i64) -> Result<(), String> {
     ensure_tables(c);
-    c.execute("INSERT INTO oidc_users VALUES(?1,?2,?3,?4,?5,?5,?5)
+    let prior: Option<(String, i64)> = c.query_row(
+        "SELECT role,COALESCE(disabled,0) FROM oidc_users WHERE sub=?1",
+        params![claims.sub],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).ok();
+    c.execute("INSERT INTO oidc_users(sub,name,raw_role,role,created_unix,
+                 updated_unix,last_login_unix,disabled)
+               VALUES(?1,?2,?3,?4,?5,?5,?5,0)
                ON CONFLICT(sub) DO UPDATE SET name=?2,raw_role=?3,role=?4,
-               updated_unix=?5,last_login_unix=?5",
+               updated_unix=?5,last_login_unix=?5,disabled=0",
         params![claims.sub, claims.name, claims.raw_role, claims.role, now])
         .map_err(|e| e.to_string())?;
-    c.execute("UPDATE oidc_sessions SET role=?2,name=?3 WHERE sub=?1",
-        params![claims.sub, claims.role, claims.name]).map_err(|e| e.to_string())?;
+    let downgraded = prior.as_ref().map(|(old, _)| {
+        role_rank(&claims.role) < role_rank(old)
+    }).unwrap_or(false);
+    if downgraded {
+        revoke_sessions(c, &claims.sub);
+    } else {
+        c.execute("UPDATE oidc_sessions SET role=?2,name=?3 WHERE sub=?1",
+            params![claims.sub, claims.role, claims.name])
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 pub fn shadow_user(c: &Connection, sub: &str) -> Option<Value> {
     ensure_tables(c);
-    c.query_row("SELECT sub,name,raw_role,role FROM oidc_users WHERE sub=?1",
+    c.query_row("SELECT sub,name,raw_role,role,COALESCE(disabled,0) \
+                 FROM oidc_users WHERE sub=?1",
         params![sub], |r| Ok(json!({"sub": r.get::<_, String>(0)?,
             "name": r.get::<_, String>(1)?, "raw_role": r.get::<_, String>(2)?,
-            "role": r.get::<_, String>(3)?, "password": Value::Null,
+            "role": r.get::<_, String>(3)?,
+            "disabled": r.get::<_, i64>(4)? != 0,
+            "password": Value::Null,
             "kind": "oidc-shadow"}))).ok()
 }
 fn create_session(c: &Connection, claims: &Claims, now: i64) -> Result<String, String> {
@@ -381,6 +485,25 @@ pub fn session_user(c: &Connection, token: &str, now: i64)
         params![hash], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?,
                                 r.get::<_, String>(2)?, r.get::<_, i64>(3)?))).ok()?;
     if row.3 <= now {
+        let _ = c.execute("DELETE FROM oidc_sessions WHERE token_hash=?1",
+                          params![hash]);
+        return None;
+    }
+    // Re-check entitlement at use time, not only at login: a shadow
+    // marked disabled, left with an unmapped role, or downgraded
+    // below the session's role kills the session on the spot instead
+    // of riding out the 12h TTL. (A missing shadow row means the
+    // session predates the shadow store shape — also fail closed.)
+    let shadow: Option<(String, i64)> = c.query_row(
+        "SELECT role,COALESCE(disabled,0) FROM oidc_users WHERE sub=?1",
+        params![row.2],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).ok();
+    let entitled = match &shadow {
+        Some((role, disabled)) => *disabled == 0
+            && role_rank(role) > 0 && role == &row.1,
+        None => false,
+    };
+    if !entitled {
         let _ = c.execute("DELETE FROM oidc_sessions WHERE token_hash=?1",
                           params![hash]);
         return None;
@@ -474,7 +597,9 @@ pub fn complete_callback(c: &Connection, cfg: &OidcConfig, code: &str,
         .map_err(|_| "token response non-JSON".to_string())?;
     let id_token = body["id_token"].as_str()
         .ok_or("token response has no id_token")?;
-    let claims = verify_jwt(cfg, id_token, Some(&nonce), now)?;
+    // Sync variant: an unmapped/disabled subject loses live sessions
+    // here, not at their expiry.
+    let claims = verify_jwt_sync(c, cfg, id_token, Some(&nonce), now)?;
     upsert_shadow(c, &claims, now)?;
     let session = create_session(c, &claims, now)?;
     Ok((claims, session))
@@ -484,11 +609,13 @@ pub fn complete_callback(c: &Connection, cfg: &OidcConfig, code: &str,
 /// shadow user so role downgrades apply to API access too.
 pub fn verify_bearer(c: &Connection, cfg: &OidcConfig, token: &str, now: i64)
     -> Result<Claims, String> {
-    let claims = verify_jwt(cfg, token, None, now)?;
+    // Sync variant: unmapped/disabled Bearer revokes cookie sessions.
+    let claims = verify_jwt_sync(c, cfg, token, None, now)?;
     // write only when something changed (Bearer is per-request)
     let cur = shadow_user(c, &claims.sub);
     let changed = cur.as_ref().map(|u| u["role"] != claims.role.as_str()
-        || u["name"] != claims.name.as_str()).unwrap_or(true);
+        || u["name"] != claims.name.as_str()
+        || u["disabled"] == json!(true)).unwrap_or(true);
     if changed { upsert_shadow(c, &claims, now)?; }
     Ok(claims)
 }
@@ -505,4 +632,86 @@ pub fn logout_url(cfg: &OidcConfig, now: i64) -> String {
         }
     }
     "/".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn claims(role: &str) -> Claims {
+        Claims { sub: "user-1".into(), name: "alice".into(),
+                 raw_role: role.into(), role: role.into() }
+    }
+    fn db() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        ensure_tables(&c);
+        c
+    }
+
+    #[test]
+    fn downgrade_revokes_live_sessions_immediately() {
+        let c = db();
+        upsert_shadow(&c, &claims("admin"), 100).unwrap();
+        let admin_session = create_session(&c, &claims("admin"), 100).unwrap();
+        assert_eq!(session_user(&c, &admin_session, 101).unwrap().1, "admin");
+        // Downgrade sync (login or Bearer): old session dies now, not
+        // at the 12h TTL; a fresh session at the new role works.
+        upsert_shadow(&c, &claims("viewer"), 200).unwrap();
+        assert!(session_user(&c, &admin_session, 201).is_none(),
+                "pre-downgrade admin session must be revoked");
+        let viewer_session = create_session(&c, &claims("viewer"), 200).unwrap();
+        assert_eq!(session_user(&c, &viewer_session, 201).unwrap().1, "viewer");
+        // Same-role sync keeps the live session.
+        upsert_shadow(&c, &claims("viewer"), 300).unwrap();
+        assert!(session_user(&c, &viewer_session, 301).is_some());
+    }
+
+    #[test]
+    fn unmapped_or_disabled_revokes_and_blocks_session_use() {
+        let c = db();
+        upsert_shadow(&c, &claims("admin"), 100).unwrap();
+        let session = create_session(&c, &claims("admin"), 100).unwrap();
+        assert!(session_user(&c, &session, 101).is_some());
+        // Unmapped/disabled sync path.
+        revoke_subject(&c, "user-1", "alice", 200);
+        assert!(session_user(&c, &session, 201).is_none(),
+                "revoked subject session must not resolve");
+        assert_eq!(shadow_user(&c, "user-1").unwrap()["disabled"], json!(true));
+        // Even a re-planted session row is blocked at use time while
+        // the shadow is disabled.
+        let planted = create_session(&c, &claims("admin"), 300).unwrap();
+        assert!(session_user(&c, &planted, 301).is_none(),
+                "disabled shadow must block session use");
+        // Re-entitlement clears disabled; new session works.
+        upsert_shadow(&c, &claims("operator"), 400).unwrap();
+        assert_eq!(shadow_user(&c, "user-1").unwrap()["disabled"], json!(false));
+        let fresh = create_session(&c, &claims("operator"), 400).unwrap();
+        assert_eq!(session_user(&c, &fresh, 401).unwrap().1, "operator");
+    }
+
+    #[test]
+    fn session_use_rechecks_shadow_role() {
+        let c = db();
+        upsert_shadow(&c, &claims("admin"), 100).unwrap();
+        let session = create_session(&c, &claims("admin"), 100).unwrap();
+        // Shadow downgraded out-of-band (session row untouched):
+        // use-time check must kill the stale admin session.
+        c.execute("UPDATE oidc_users SET role='viewer' WHERE sub='user-1'", [])
+            .unwrap();
+        assert!(session_user(&c, &session, 101).is_none());
+    }
+
+    #[test]
+    fn disabled_and_unmapped_claims_are_unentitled() {
+        for p in [json!({"role": "admin", "disabled": true}),
+                  json!({"role": "admin", "enabled": false}),
+                  json!({"role": "admin", "status": "disabled"}),
+                  json!({"role": "l1"}),
+                  json!({"roles": ["l1", "consumer"]}),
+                  json!({})] {
+            let e = role_from_claims(&p).unwrap_err();
+            assert!(e.starts_with(UNENTITLED_PREFIX), "{p}: {e}");
+        }
+        assert_eq!(role_from_claims(&json!({"role": "admin"})).unwrap().1,
+                   "admin");
+    }
 }
